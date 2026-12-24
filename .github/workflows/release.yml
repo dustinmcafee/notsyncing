@@ -1,85 +1,496 @@
 name: Release
 
-# Builds the desktop executables for Linux, Windows and macOS, and the
-# Android APK, whenever a version tag is pushed.
+# Builds the game for Linux, Windows, macOS and Android, stamps every build
+# with one version, and publishes them as a GitHub release.
+#
+# Two ways to start it:
+#
+#   1. Push a version tag such as v0.2.0.
+#   2. Run it by hand from the Actions tab, on the default branch, and type
+#      the version. The tag is then created for you, on the commit the run
+#      started from.
+#
+# Either way the version comes from the tag and nowhere else: nothing has to
+# be edited or committed first. A version with a suffix, such as 0.2.0-rc.1,
+# is published as a pre-release.
+#
+# Actions are pinned to exact commits, and nothing here restores a build
+# cache: what is published is built from this commit's sources and nothing
+# left over from another run.
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, such as 0.2.0 or 0.2.0-rc.1'
+        required: true
+        type: string
+
+# One release at a time for a given tag or branch.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Naming the shell turns on pipefail: a command that fails in the middle of
+# a pipe fails the step.
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
+  # What winit needs to build on Linux.
+  LINUX_PACKAGES: pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libwayland-dev
+  # The version of cargo-ndk the Android build is known to work with.
+  CARGO_NDK_VERSION: 3.1.2
 
 jobs:
+  # Works out the version once, so that every other job builds the same one.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Read the version
+        id: version
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TYPED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            version="${TYPED#v}"
+            # By hand, only from the default branch.
+            if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+              echo "::error::Run a release by hand from $DEFAULT_BRANCH, not from $REF_NAME."
+              exit 1
+            fi
+          fi
+          # The whole value has to be a version, not just one line of it.
+          number='(0|[1-9][0-9]{0,3})'
+          small='(0|[1-9][0-9]?)'
+          part='(0|[1-9][0-9]*|[0-9]*[A-Za-z][0-9A-Za-z]*)'
+          if ! [[ "$version" =~ ^$number\.$small\.$small(-$part(\.$part)*)?$ ]]; then
+            echo "::error::That is not a version. Use MAJOR.MINOR.PATCH, optionally with a suffix such as -rc.1, with major below 10000 and minor and patch below 100."
+            exit 1
+          fi
+          # Started by hand, the tag must still be free. Only a clear "not
+          # found" counts as free: any other answer stops the run.
+          if [ "$REF_TYPE" != "tag" ]; then
+            if answer="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" 2>&1)"; then
+              echo "::error::The tag v$version already exists. Pick the next version."
+              exit 1
+            elif ! grep -q 'HTTP 404' <<< "$answer"; then
+              echo "::error::Could not tell whether the tag v$version exists: $answer"
+              exit 1
+            fi
+          fi
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing **v$version**" >> "$GITHUB_STEP_SUMMARY"
+
+  # Nothing is built for release unless the whole suite passes first.
+  check:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Install what the window library needs
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
   desktop:
+    name: ${{ matrix.name }}
+    needs: [version, check]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: notsyncing-linux-x86_64.tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: notsyncing-windows-x86_64.zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: notsyncing-macos-arm64.tar.gz
-          - os: macos-13
-            target: x86_64-apple-darwin
-            archive: notsyncing-macos-x86_64.tar.gz
+          # The oldest Ubuntu on offer, so the executables run on older
+          # distributions too.
+          - name: Linux x86_64
+            os: ubuntu-22.04
+            platform: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
+          - name: Linux arm64
+            os: ubuntu-22.04-arm
+            platform: linux-arm64
+            targets: aarch64-unknown-linux-gnu
+          - name: Windows x86_64
+            os: windows-latest
+            platform: windows-x86_64
+            targets: x86_64-pc-windows-msvc
+          # One build for both Apple silicon and Intel.
+          - name: macOS universal
+            os: macos-latest
+            platform: macos-universal
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PACKAGE: notsyncing-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+      TARGETS: ${{ matrix.targets }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Test
-        run: cargo test -p notsyncing-core -p notsyncing-ui -p notsyncing-render
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p notsyncing -p notsyncing-term
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
         run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/release/notsyncing target/${{ matrix.target }}/release/notsyncing-term dist/
-          cp README.md crates/render/assets/OFL.txt dist/
-          tar -czf ${{ matrix.archive }} -C dist .
-      - name: Package (Windows)
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          for target in $TARGETS; do rustup target add "$target"; done
+      - name: Install what the window library needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+
+      # Exactly the dependencies the lockfile names, fetched before the
+      # version is stamped (which rewrites this project's own entries in it).
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      # The pinned runs must come out the same on this system as on every
+      # other: that is what makes a seed or a replay mean the same thing
+      # to everyone.
+      - name: Test the simulation here
+        run: cargo test --locked -p notsyncing-core
+
+      - name: Stamp the version
+        run: bash scripts/set-version.sh "$VERSION"
+
+      # Offline: the only thing that may change in the lockfile from here
+      # is this project's own version.
+      - name: Build
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --target "$target" -p notsyncing -p notsyncing-term
+          done
+
+      - name: Collect the executables
+        run: |
+          mkdir -p "dist/$PACKAGE"
+          set -- $TARGETS
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            for bin in notsyncing notsyncing-term; do
+              lipo -create -output "dist/$bin" "target/$1/release/$bin" "target/$2/release/$bin"
+              lipo -info "dist/$bin"
+            done
+            bash scripts/macos-bundle.sh dist/notsyncing "$VERSION" "dist/$PACKAGE"
+            cp dist/notsyncing-term "dist/$PACKAGE/"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            cp "target/$1/release/notsyncing.exe" "target/$1/release/notsyncing-term.exe" "dist/$PACKAGE/"
+          else
+            cp "target/$1/release/notsyncing" "target/$1/release/notsyncing-term" "dist/$PACKAGE/"
+          fi
+          cp README.md "dist/$PACKAGE/"
+          cp crates/render/assets/OFL.txt "dist/$PACKAGE/FONT-LICENCE.txt"
+
+      # The build has to report the version it was stamped with, and has to
+      # be able to draw a frame with no display attached.
+      - name: Check what was built
+        run: |
+          cd "dist/$PACKAGE"
+          if [ "$RUNNER_OS" = "macOS" ]; then game="./Not Syncing.app/Contents/MacOS/notsyncing"; else game=./notsyncing; fi
+          reported="$(./notsyncing-term --version)"
+          echo "$reported"
+          [ "$reported" = "notsyncing-term $VERSION" ]
+          "$game" --no-save --seed 3 --screenshot ../frame.png --keys '{enter}f'
+          [ -s ../frame.png ]
+
+      - name: Pack (tar.gz)
+        if: runner.os != 'Windows'
+        run: tar -czf "$PACKAGE.tar.gz" -C dist "$PACKAGE"
+      - name: Pack (zip)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/notsyncing.exe, target/${{ matrix.target }}/release/notsyncing-term.exe, README.md, crates/render/assets/OFL.txt dist/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+        run: Compress-Archive -Path "dist/$env:PACKAGE" -DestinationPath "$env:PACKAGE.zip"
 
-  android:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+          name: release-${{ matrix.platform }}
+          path: |
+            ${{ env.PACKAGE }}.tar.gz
+            ${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+
+  # Builds the Android app with no secrets anywhere near it: this job runs
+  # the compiler, every dependency's build script and Gradle's plugins, and
+  # none of them gets to see a signing key. It produces an unsigned release
+  # build, and a debug build to fall back on.
+  android-build:
+    name: Android (build)
+    needs: [version, check]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - name: Install the NDK and cargo-ndk
+
+      - name: Find the NDK and install cargo-ndk
         run: |
-          sdkmanager "ndk;27.1.12297006"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.1.12297006" >> "$GITHUB_ENV"
-          cargo install cargo-ndk --locked
-      - name: Build the APK
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ ! -d "$ndk" ]; then
+            echo "::error::No Android NDK on this runner."
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Stamp the version
+        run: bash scripts/set-version.sh "$VERSION"
+
+      - name: Build both APKs
         working-directory: android
-        run: ./gradlew --no-daemon assembleDebug
-      - uses: actions/upload-artifact@v4
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          ./gradlew --no-daemon assembleRelease assembleDebug
+          mkdir -p ../apk
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ../apk/unsigned.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../apk/debug.apk
+
+      - name: Check what was built
+        run: |
+          aapt="$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
+          for apk in apk/unsigned.apk apk/debug.apk; do
+            "$aapt" dump badging "$apk" > badging.txt
+            head -1 badging.txt
+            grep -q "versionName='$VERSION'" badging.txt
+            unzip -l "$apk" > contents.txt
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              grep -q "lib/$abi/libnotsyncing.so" contents.txt
+            done
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: notsyncing-android-debug.apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: build-android
+          path: apk/*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # Signs what the job above built. This is the only job that holds the
+  # keystore, and it runs nothing from the project or its dependencies: it
+  # downloads one file and runs the Android SDK's own signing tool on it.
+  android-sign:
+    name: Android (sign)
+    needs: [version, android-build]
+    runs-on: ubuntu-latest
+    # The signing secrets can be kept in this environment, with rules on
+    # which branches and tags may use it, and not at repository level where
+    # any workflow on any branch can read them. See the README.
+    environment: release
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-android
+          path: apk
+      - name: Sign
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            # Settings for a keystore that is not there are a mistake, such
+            # as a misspelt secret: not a reason to publish something else.
+            if [ -n "$KEYSTORE_PASSWORD$KEY_ALIAS$KEY_PASSWORD" ]; then
+              echo "::error::Signing settings are present but ANDROID_KEYSTORE_BASE64 is not."
+              exit 1
+            fi
+            # No keystore at all: say so loudly, and publish the debug
+            # build under a name that says what it is.
+            echo "::warning::No signing keystore in the repository's secrets: publishing a debug build signed with a throwaway key. See the README, under Releases."
+            out="notsyncing-$VERSION-android-debug.apk"
+            cp apk/debug.apk "$out"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "sha256=$(sha256sum "$out" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD or ANDROID_KEY_ALIAS is not."
+            exit 1
+          fi
+          # What is about to be signed has to be this app, at this version,
+          # and a release build. The job that built it checked too, but the
+          # key is used here, so it is checked here.
+          "$tools/aapt2" dump badging apk/unsigned.apk > badging.txt
+          head -1 badging.txt
+          grep -q "^package: name='com.dustinmcafee.notsyncing' " badging.txt
+          grep -q "versionName='$VERSION'" badging.txt
+          if grep -q '^application-debuggable' badging.txt; then
+            echo "::error::The release build is debuggable."
+            exit 1
+          fi
+          # An unset secret arrives as an empty string: the key's password
+          # is the keystore's unless one was given.
+          export KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          keystore="$RUNNER_TEMP/release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          out="notsyncing-$VERSION-android.apk"
+          signed=0
+          "$tools/apksigner" sign \
+            --ks "$keystore" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --debuggable-apk-permitted false \
+            --out "$out" apk/unsigned.apk || signed=$?
+          # The keystore goes whether or not that worked.
+          rm -f "$keystore" "$out.idsig"
+          [ "$signed" -eq 0 ]
+          # It must verify, and the certificate is put on record so that a
+          # release signed with any other key stands out.
+          "$tools/apksigner" verify --print-certs "$out" > certs.txt
+          cat certs.txt
+          {
+            echo "### Android signing certificate"
+            echo '```'
+            grep 'certificate' certs.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$out" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: notsyncing-*-android*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [version, desktop, android-sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      SIGNED: ${{ needs.android-sign.outputs.signed }}
+      APK_SHA256: ${{ needs.android-sign.outputs.sha256 }}
+      REF_TYPE: ${{ github.ref_type }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Each artifact into a directory of its own, so that no job's upload
+      # can stand in for another's.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: artifacts
+
+      # Exactly the files a release is made of, each from the job that is
+      # meant to have made it, and nothing else.
+      - name: Collect exactly what is expected
+        run: |
+          if [ "$SIGNED" = "true" ]; then apk="notsyncing-$VERSION-android.apk"; else apk="notsyncing-$VERSION-android-debug.apk"; fi
+          expected=(
+            "release-linux-x86_64/notsyncing-$VERSION-linux-x86_64.tar.gz"
+            "release-linux-arm64/notsyncing-$VERSION-linux-arm64.tar.gz"
+            "release-macos-universal/notsyncing-$VERSION-macos-universal.tar.gz"
+            "release-windows-x86_64/notsyncing-$VERSION-windows-x86_64.zip"
+            "release-android/$apk"
+          )
+          mkdir dist
+          for file in "${expected[@]}"; do
+            if [ ! -f "artifacts/$file" ]; then
+              echo "::error::Missing $file"
+              exit 1
+            fi
+            cp "artifacts/$file" dist/
+          done
+          found="$(find artifacts -type f | wc -l)"
+          if [ "$found" -ne "${#expected[@]}" ]; then
+            echo "::error::Expected ${#expected[@]} files in the artifacts, found $found:"
+            find artifacts -type f
+            exit 1
+          fi
+          # The APK is the one the signing job produced, byte for byte.
+          if [ "$(sha256sum "dist/$apk" | cut -d' ' -f1)" != "$APK_SHA256" ]; then
+            echo "::error::$apk is not the file the signing job produced."
+            exit 1
+          fi
+          cd dist
+          sha256sum notsyncing-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create the release
+        working-directory: dist
+        run: |
+          # The tag has to be on the commit that was built: anything else
+          # would publish binaries under a tag that names different source.
+          # Started by hand, the tag is made here, and making it fails if it
+          # already exists.
+          if [ "$REF_TYPE" != "tag" ]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" > /dev/null \
+              || echo "::notice::Could not create $TAG; checking whether it is already where it should be."
+          fi
+          tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)"
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG points at $tagged, but this run built $GITHUB_SHA."
+            exit 1
+          fi
+          flags=()
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          notes=""
+          if [ "$SIGNED" != "true" ]; then
+            notes="**Android:** this APK is a debug build signed with a throwaway key. It cannot be installed over another release (uninstall the old one first), and being a debug build it can be inspected by anyone with USB debugging access to the device."
+          fi
+          # Only ever against the tag checked above, and never over a
+          # release that already exists.
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Not Syncing $TAG" \
+            --notes "$notes" \
+            --generate-notes \
+            "${flags[@]}" \
+            notsyncing-* SHA256SUMS.txt
+          echo "Published [$TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"

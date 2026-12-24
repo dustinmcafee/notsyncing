@@ -1,27 +1,126 @@
 name: CI
 
+# Every push to main and every pull request: format, lint, the whole test
+# suite on all three desktop systems, and an Android build. No secrets are
+# used here, so it is safe to run on pull requests from forks.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Naming the shell turns on pipefail: a command that fails in the middle of
+# a pipe fails the step.
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
+  # What winit needs to build on Linux.
+  LINUX_PACKAGES: pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libwayland-dev
+  # The version of cargo-ndk the Android build is known to work with.
+  CARGO_NDK_VERSION: 3.1.2
 
 jobs:
-  test:
+  lint:
+    name: Format and lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install what the window library needs
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: The scripts parse
+        run: |
+          for script in scripts/*.sh android/build-native.sh; do
+            echo "$script"
+            bash -n "$script"
+          done
+      - name: The version script stamps and refuses
+        run: |
+          bash scripts/set-version.sh 9.8.7-rc.1
+          grep -q '^version = "9.8.7-rc.1"$' Cargo.toml
+          for bad in 1.2 0.100.0 "0.1.0 extra" ""; do
+            if bash scripts/set-version.sh "$bad"; then
+              echo "::error::set-version.sh accepted '$bad'"
+              exit 1
+            fi
+          done
+          git checkout Cargo.toml
+
+  # The simulation is meant to play out identically everywhere: the pinned
+  # runs in the test suite are what prove it on each system.
+  test:
+    name: Test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install what the window library needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Test
-        run: cargo test
-      - name: Screenshot without a display
-        run: cargo run --release -p notsyncing -- --seed 3 --screenshot frame.png --keys '{enter}f'
+        run: cargo test --locked
+      - name: Draw a frame without a display
+        run: |
+          cargo run --locked --release -p notsyncing -- --no-save --seed 3 --screenshot frame.png --keys '{enter}f'
+          [ -s frame.png ]
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-android
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Find the NDK and install cargo-ndk
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ ! -d "$ndk" ]; then
+            echo "::error::No Android NDK on this runner."
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+      - name: Build the APK and run Android lint
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug lintDebug
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notsyncing-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

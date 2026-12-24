@@ -7,3 +7,11 @@
 /crates/web/dist
 *.replay
 /android/app/src/main/jniLibs
+
+# Signing keys never belong in the repository.
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+/android/.kotlin

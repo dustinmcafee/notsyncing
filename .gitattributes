@@ -1,0 +1,9 @@
+# Scripts keep Unix line endings on every checkout, Windows included.
+*.sh    text eol=lf
+gradlew text eol=lf
+*.toml  text eol=lf
+*.rs    text eol=lf
+*.png   binary
+*.ttf   binary
+*.jar   binary
+gradlew.bat text eol=crlf
