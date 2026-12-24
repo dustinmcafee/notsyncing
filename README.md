@@ -15,12 +15,14 @@ network card, and transmit yourself off the box before the panic.
    machine runs out, the OOM killer arrives and kills whichever process on
    the floor holds the most. Being healthy makes you the target. Shed
    memory and you are safer and weaker; or make sure something else is
-   bigger. Every process is drawn as
-   an orb the size of its memory, so you can see who that is.
+   bigger. Every process is drawn as an orb the size of its memory, so you
+   can see who that is. The killer is slow and nothing stops it, walls
+   included: outpace it to the exit, or stop being the biggest.
 2. **The map is evicted least-recently-used first.** Pressure rises every
-   tick. Past 60%, `kswapd` reclaims ground you have seen but are not
-   looking at, oldest first, and the level dissolves behind you. Ground you
-   have never seen is never taken.
+   tick, and faster the longer you stay on a floor. Past 60%, `kswapd`
+   reclaims ground you have seen but are not looking at, oldest first, and
+   the level dissolves behind you until it has freed all it can. Ground you
+   have never seen is never taken, and `mmap` bridges what was.
 3. **Turn order is the scheduler.** The process with the lowest virtual
    runtime acts next, weighted by `nice`.
 
@@ -59,6 +61,8 @@ grid. They share everything except how they draw, including the save file.
 | Key | Action |
 |---|---|
 | `h j k l y u b n`, arrows, Home/End/PgUp/PgDn | Move, or attack by walking into something |
+| `s` | Explore: walk to what you have not seen, pick up what is lying about, and stop when something needs a decision |
+| Shift with a move letter | Run that way until something is in the way |
 | `.` or space | Wait |
 | `>` or Enter | Take the exit while standing on it |
 | the letter beside each syscall | Make that call. Ones that need a target open a cursor: aim, then Enter |
@@ -66,10 +70,18 @@ grid. They share everything except how they draw, including the save file.
 | `c` | Status sheet |
 | Tab | Next target while aiming; next panel on narrow screens |
 | `?` | Help |
-| `q` | Quit |
+| Esc | Stop walking; otherwise the pause menu: keys, status, settings, abandon the run, quit |
+| `q` | Abandon the run |
 
 The mouse works everywhere: click a cell to walk there, click something next
-to you to hit it, click a syscall to call it, click a target to fire.
+to you to hit it, click a syscall to call it, click a target to fire. The
+button on the map explores, and becomes the way down when you stand on the
+exit.
+
+How long a floor is safe to stay on is the game's clock. Explore it all and
+you find more man pages, items and memory, and you will usually meet the OOM
+killer; head straight for the exit and you rarely will, and arrive poorer.
+The status line counts down to it once it is close.
 
 Useful options: `--seed 0x2a` for a particular run, `--replay FILE` to watch
 a recording (the last run is always saved as `last.replay`), `--data-dir` and
@@ -90,8 +102,9 @@ Gradle runs `android/build-native.sh`, which cross-compiles the Rust library
 for arm64-v8a, armeabi-v7a and x86_64. It needs an Android NDK; set
 `ANDROID_NDK_HOME`, or the newest one under the SDK is used. The app is one
 activity that shows the frames the Rust renderer draws and passes touches
-back. Tap to walk, tap things to hit or use them; the back gesture steps
-out a level at a time.
+back. Tap to walk, tap things to hit or use them, tap the button on the map
+to explore; the back gesture opens the pause menu during a run and steps out
+a level at a time elsewhere.
 
 ## How it is put together
 
@@ -110,11 +123,13 @@ frontend only translates its own keys, clicks or touches.
 ## Development
 
 ```sh
-cargo test                  # about 230 tests
+cargo test                  # about 265 tests
 cargo clippy --all-targets
 
 # Bot win rates and causes of death, per class:
 cargo run -p notsyncing-core --release --example balance 300 40
+# How long each floor takes and how often the OOM killer is called:
+cargo run -p notsyncing-core --release --example pressure 200 40
 # One bot run, narrated turn by turn:
 cargo run -p notsyncing-core --release --example trace 7 sh
 # Every region's floor, printed:
@@ -135,9 +150,69 @@ whole recorded games so that an unintended change to the rules cannot slip
 by. After an intended one, regenerate that table as its header says.
 
 Windows builds cross-compile from Linux with
-`cargo build --release --target x86_64-pc-windows-gnu`. The release workflow
-builds Linux, Windows and macOS executables and the APK when a `v*` tag is
-pushed.
+`cargo build --release --target x86_64-pc-windows-gnu`.
+
+## Releases
+
+A version tag such as `v0.2.0`, once it reaches GitHub, builds and publishes
+everything. `.github/workflows/release.yml` runs the whole test suite, builds
+the game for Linux (x86_64 and arm64), Windows (x86_64), macOS (one universal
+build for Apple silicon and Intel, as an app bundle) and Android (one APK for
+arm64-v8a, armeabi-v7a and x86_64), and attaches them to a GitHub release
+with generated notes and a `SHA256SUMS.txt`.
+
+The same workflow can be started by hand from the Actions tab, on the default
+branch, with no tag at all: type a version and it creates the tag itself, on
+the commit the run started from. A version with a suffix, such as
+`0.2.0-rc.1`, becomes a pre-release.
+
+The tag is the version. `scripts/set-version.sh` stamps it into the
+workspace's `Cargo.toml`, which is the one place a version is written: every
+crate inherits it, `--version` reports it, and the Android build derives its
+`versionName` and `versionCode` from it. Nothing needs editing or committing
+before a release.
+
+Android releases are signed if the repository has the secrets below, and are
+a debug build signed with a throwaway key if it does not. With a throwaway
+key each release has to be uninstalled before the next will install, so it is
+worth setting them once:
+
+```sh
+keytool -genkeypair -keystore release.jks -alias notsyncing \
+        -keyalg RSA -keysize 4096 -validity 10000
+base64 -w0 release.jks | gh secret set ANDROID_KEYSTORE_BASE64
+gh secret set ANDROID_KEYSTORE_PASSWORD
+gh secret set ANDROID_KEY_ALIAS --body notsyncing
+gh secret set ANDROID_KEY_PASSWORD    # only if it differs from the keystore's
+```
+
+Keep `release.jks` somewhere safe and out of the repository: an app can only
+be updated by a build signed with the same key. The pipeline builds the APK
+unsigned in one job and signs it in another, so the key is never in the same
+job as the compiler, the dependencies' build scripts or Gradle's plugins. The
+signing job prints the certificate's fingerprint in its summary; it should be
+the same for every release. Signing settings that are only half there stop
+the release, and no keystore at all is said in the release notes.
+
+The workflows pin every action to an exact commit and the release builds use
+no cache from earlier runs. `.github/dependabot.yml` proposes updates to
+those pins and to the Rust and Gradle dependencies.
+
+The signing job runs in a GitHub environment named `release`. The secrets
+work at repository level, but there any workflow on any branch can read
+them. To close that, create the `release` environment in the repository's
+settings, restrict it to `main` and `v*` tags, and set the four secrets on it
+instead (the same commands with `--env release`). A tag ruleset that limits
+who can create `v*` tags is worth adding alongside.
+
+The macOS build is not notarised, so macOS will not open it the first time.
+Either allow it under System Settings, Privacy & Security, Open Anyway, or
+clear the quarantine flag on the whole extracted folder with
+`xattr -dr com.apple.quarantine notsyncing-*-macos-universal`.
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull
+request: format, lint, the tests on Linux, Windows and macOS, and an Android
+build.
 
 ## Credits
 
