@@ -13,11 +13,15 @@ pub enum Tile {
     Void,
     /// The way down to the next region.
     Exit,
+    /// An exit that stays shut until the floor's boss is dead.
+    Gate,
+    /// A jump slot. Stepping on it carries you to the cell it is bound to.
+    Plt,
 }
 
 impl Tile {
     pub fn passable(self) -> bool {
-        matches!(self, Tile::Floor | Tile::Exit)
+        matches!(self, Tile::Floor | Tile::Exit | Tile::Plt)
     }
 
     pub fn opaque(self) -> bool {
@@ -34,7 +38,12 @@ pub struct Map {
     pub visible: Grid<bool>,
     /// The tick at which each cell was last in view. Drives LRU reclaim.
     pub last_used: Grid<u32>,
+    /// Cells pinned by `mlock`. They are never reclaimed.
+    pub locked: Grid<bool>,
+    /// Pairs of jump slots. Each cell of a pair leads to the other.
+    pub links: Vec<(Pos, Pos)>,
     pub entry: Pos,
+    /// The exit, or the gate that will become it.
     pub exit: Pos,
 }
 
@@ -46,6 +55,8 @@ impl Map {
             seen: Grid::new(w, h, false),
             visible: Grid::new(w, h, false),
             last_used: Grid::new(w, h, 0),
+            locked: Grid::new(w, h, false),
+            links: Vec::new(),
             entry,
             exit,
         }
@@ -61,6 +72,11 @@ impl Map {
 
     pub fn in_bounds(&self, p: Pos) -> bool {
         self.tiles.in_bounds(p)
+    }
+
+    /// Not on the outermost ring of cells, which always stays solid.
+    pub fn interior(&self, p: Pos) -> bool {
+        p.x > 0 && p.y > 0 && p.x < self.w() - 1 && p.y < self.h() - 1
     }
 
     /// Out-of-bounds cells are impassable.
@@ -79,5 +95,27 @@ impl Map {
 
     pub fn is_seen(&self, p: Pos) -> bool {
         self.seen.get(p).copied().unwrap_or(false)
+    }
+
+    pub fn is_locked(&self, p: Pos) -> bool {
+        self.locked.get(p).copied().unwrap_or(false)
+    }
+
+    /// Where the jump slot at `p` leads, if `p` is one.
+    pub fn link_of(&self, p: Pos) -> Option<Pos> {
+        self.links.iter().find_map(|&(a, b)| {
+            if a == p {
+                Some(b)
+            } else if b == p {
+                Some(a)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Whether the floor's exit is still a shut gate.
+    pub fn gate_shut(&self) -> bool {
+        self.tiles[self.exit] == Tile::Gate
     }
 }

@@ -1,32 +1,58 @@
 //! Application state: which screen is up, the current run, and how input
-//! and elapsed time change them. Drawing lives in `render.rs`.
+//! and elapsed time change them. Drawing lives in `render`.
 
 use crate::input::Input;
-use notsyncing_core::{Action, Event, Game, Level, PLAYER_PID, Pos, RunState, Syscall, path, rng};
+use crate::profile::{Profile, RunRecord, WALK_SPEEDS};
+use crate::theme::{Theme, Tone};
+use crate::tips::Tip;
+use notsyncing_core::content::FD_BASE;
+use notsyncing_core::event::Denial;
+use notsyncing_core::{
+    Action, Class, Dir, Errno, Event, Game, Kind, PLAYER_PID, Pos, Region, Replay, RunState,
+    Syscall, Tile, path, rng,
+};
 use ratatui::layout::{Position, Rect};
 use std::collections::VecDeque;
 
-const LOG_CAPACITY: usize = 200;
-/// Delay between steps when walking to a tapped cell.
-const TRAVEL_STEP_MS: u32 = 45;
+const LOG_CAPACITY: usize = 300;
 const HIT_MS: u32 = 160;
 const DISSOLVE_MS: u32 = 420;
 const SPARK_MS: u32 = 220;
+const BEAM_MS: u32 = 130;
 /// Taps are ignored this long after a run ends, so a tap meant for the game
 /// does not immediately dismiss the summary.
 const END_SCREEN_GUARD_MS: u32 = 600;
+/// Playback speeds for the replay viewer, in milliseconds per action.
+pub(crate) const REPLAY_SPEEDS: [u32; 5] = [400, 200, 100, 50, 20];
+const DAILY_SALT: u64 = 0x6E6F_7473_796E_6369;
+
+/// What a frontend hands the app at start-up.
+#[derive(Clone, Debug, Default)]
+pub struct AppConfig {
+    /// Seed for the first ordinary run; later runs derive theirs from it.
+    pub seed: u64,
+    /// Days since 1970-01-01, for the daily run and for history.
+    pub today: u32,
+    /// The saved profile, if there is one.
+    pub profile: Option<String>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Title,
+    Classes,
+    Codex,
+    History,
+    Settings,
     Play,
-    Dead,
-    Won,
+    End,
+    Replay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Overlay {
     Help,
+    Sheet,
     ConfirmQuit,
 }
 
@@ -50,21 +76,69 @@ impl Panel {
     }
 }
 
+/// What is being aimed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Aim {
+    Sys(Syscall),
+    /// A file descriptor slot.
+    Fd(u8),
+}
+
 /// What movement keys and taps currently mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Normal,
-    /// Choosing the cell a syscall applies to.
+    /// Choosing the cell something applies to.
     Target {
-        sys: Syscall,
+        aim: Aim,
         cursor: Pos,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TitleItem {
+    Run,
+    Daily,
+    Class,
+    Codex,
+    History,
+    Settings,
+    Quit,
+}
+
+pub(crate) const TITLE_ITEMS: [TitleItem; 7] = [
+    TitleItem::Run,
+    TitleItem::Daily,
+    TitleItem::Class,
+    TitleItem::Codex,
+    TitleItem::History,
+    TitleItem::Settings,
+    TitleItem::Quit,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsItem {
+    Theme,
+    Walk,
+    Tips,
+    ResetTips,
+    Back,
+}
+
+pub(crate) const SETTINGS_ITEMS: [SettingsItem; 5] = [
+    SettingsItem::Theme,
+    SettingsItem::Walk,
+    SettingsItem::Tips,
+    SettingsItem::ResetTips,
+    SettingsItem::Back,
+];
+
+pub(crate) const CODEX_TABS: [&str; 5] = ["procs", "calls", "files", "libs", "regions"];
+
 pub(crate) struct LogLine {
     pub stamp: String,
     pub text: String,
-    pub level: Level,
+    pub tone: Tone,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,8 +147,10 @@ pub(crate) enum EffectKind {
     Hit,
     /// This cell is being reclaimed.
     Dissolve,
-    /// Something appeared here.
+    /// Something appeared or changed here.
     Spark,
+    /// A signal passing through.
+    Beam,
 }
 
 pub(crate) struct Effect {
@@ -90,6 +166,15 @@ pub(crate) struct MapView {
     pub origin: Pos,
 }
 
+/// A recording being played back.
+pub(crate) struct Viewer {
+    pub replay: Replay,
+    pub index: usize,
+    pub paused: bool,
+    pub speed: usize,
+    acc_ms: u32,
+}
+
 pub struct App {
     pub(crate) game: Game,
     pub(crate) screen: Screen,
@@ -102,22 +187,64 @@ pub struct App {
     travel: Vec<Pos>,
     travel_ms: u32,
     pub(crate) map_view: Option<MapView>,
-    /// Tappable regions recorded by the last draw of the compact layout.
-    pub(crate) tab_areas: Vec<(Rect, Panel)>,
-    pub(crate) panel_area: Option<Rect>,
-    /// Seed the next run will use.
+    /// Tappable regions recorded by the last draw, and what each does.
+    pub(crate) hits: Vec<(Rect, Input)>,
+
+    pub(crate) profile: Profile,
+    pub(crate) theme: Theme,
+    dirty: bool,
+    /// Seed the next ordinary run will use.
     pub(crate) next_seed: u64,
+    pub(crate) today: u32,
+    /// The current run is today's daily seed.
+    pub(crate) daily: bool,
+    /// The current run is the daily attempt that counts.
+    pub(crate) daily_counts: bool,
+    recorded: Vec<Action>,
+    replay_out: Option<String>,
+    pub(crate) viewer: Option<Viewer>,
+    /// Classes the run that just ended unlocked.
+    pub(crate) unlocked_now: Vec<Class>,
+
+    pub(crate) menu: usize,
+    pub(crate) class_cursor: usize,
+    pub(crate) codex_tab: usize,
+    pub(crate) codex_row: usize,
+    pub(crate) settings_row: usize,
+    pub(crate) history_scroll: usize,
+
     screen_ms: u32,
     log_tick: u32,
     log_seq: u32,
     quit: bool,
 }
 
+/// Cells on the straight line between two cells, ends excluded.
+fn line_between(a: Pos, b: Pos) -> Vec<Pos> {
+    let steps = a.cheb(b);
+    (1..steps)
+        .map(|i| {
+            // Rounded linear interpolation; exact for the eight directions.
+            let lerp =
+                |from: i32, to: i32| from + ((to - from) * 2 * i + steps).div_euclid(2 * steps);
+            Pos::new(lerp(a.x, b.x), lerp(a.y, b.y))
+        })
+        .collect()
+}
+
+pub fn daily_seed(today: u32) -> u64 {
+    rng::mix(u64::from(today) ^ DAILY_SALT)
+}
+
 impl App {
-    /// `seed` is used for the first run; later runs derive theirs from it.
-    pub fn new(seed: u64) -> Self {
+    pub fn new(config: AppConfig) -> Self {
+        let profile = config
+            .profile
+            .as_deref()
+            .map(Profile::from_json)
+            .unwrap_or_default();
         App {
-            game: Game::new(seed),
+            game: Game::new(config.seed, profile.class),
             screen: Screen::Title,
             overlay: None,
             panel: Panel::Dmesg,
@@ -127,15 +254,32 @@ impl App {
             travel: Vec::new(),
             travel_ms: 0,
             map_view: None,
-            tab_areas: Vec::new(),
-            panel_area: None,
-            next_seed: seed,
+            hits: Vec::new(),
+            theme: profile.theme.theme(),
+            profile,
+            dirty: false,
+            next_seed: config.seed,
+            today: config.today,
+            daily: false,
+            daily_counts: false,
+            recorded: Vec::new(),
+            replay_out: None,
+            viewer: None,
+            unlocked_now: Vec::new(),
+            menu: 0,
+            class_cursor: 0,
+            codex_tab: 0,
+            codex_row: 0,
+            settings_row: 0,
+            history_scroll: 0,
             screen_ms: 0,
             log_tick: 0,
             log_seq: 0,
             quit: false,
         }
     }
+
+    // ---- what a frontend may ask ------------------------------------------
 
     pub fn should_quit(&self) -> bool {
         self.quit
@@ -161,16 +305,58 @@ impl App {
         &self.game
     }
 
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
     /// True while something on screen is changing without input, so the
     /// frontend should keep redrawing at full frame rate.
     pub fn is_animating(&self) -> bool {
-        !self.effects.is_empty() || !self.travel.is_empty()
+        let replaying = self.screen == Screen::Replay
+            && self
+                .viewer
+                .as_ref()
+                .is_some_and(|v| !v.paused && v.index < v.replay.actions.len());
+        !self.effects.is_empty() || !self.travel.is_empty() || replaying
     }
 
     /// True while a tap-to-walk route is still being followed.
     pub fn is_travelling(&self) -> bool {
         !self.travel.is_empty()
     }
+
+    /// The profile as JSON, if it has changed since this was last called.
+    /// The frontend should write it somewhere durable.
+    pub fn take_save(&mut self) -> Option<String> {
+        std::mem::take(&mut self.dirty).then(|| self.profile.to_json())
+    }
+
+    /// The recording of the run that just ended, once.
+    pub fn take_replay(&mut self) -> Option<String> {
+        self.replay_out.take()
+    }
+
+    /// Starts playing back a recording. Fails if it is not valid, was made
+    /// by another version, or no longer plays back to its recorded ending.
+    pub fn load_replay(&mut self, json: &str) -> Result<(), String> {
+        let replay: Replay =
+            serde_json::from_str(json).map_err(|e| format!("not a recording: {e}"))?;
+        replay.verify().map_err(|e| e.to_string())?;
+        self.game = replay.start();
+        self.viewer = Some(Viewer {
+            replay,
+            index: 0,
+            paused: false,
+            speed: 2,
+            acc_ms: 0,
+        });
+        self.reset_run_view();
+        self.set_screen(Screen::Replay);
+        self.push_log(Tone::Kernel, "replaying a recorded run".to_string());
+        Ok(())
+    }
+
+    // ---- small queries -----------------------------------------------------
 
     /// Whether the player could make this syscall right now, at some target.
     pub(crate) fn usable(&self, sys: Syscall) -> bool {
@@ -181,6 +367,27 @@ impl App {
                 .any(|t| self.game.check(sys, Some(*t)).is_ok())
         } else {
             self.game.check(sys, None).is_ok()
+        }
+    }
+
+    pub(crate) fn aim_targets(&self, aim: Aim) -> Vec<Pos> {
+        match aim {
+            Aim::Sys(sys) => self.game.targets(sys),
+            Aim::Fd(slot) => self.game.fd_targets(slot),
+        }
+    }
+
+    pub(crate) fn aim_range(&self, aim: Aim) -> i32 {
+        match aim {
+            Aim::Sys(sys) => sys.range(),
+            Aim::Fd(slot) => self.game.fds[usize::from(slot)].map_or(0, |i| i.range()),
+        }
+    }
+
+    pub(crate) fn aim_name(&self, aim: Aim) -> &'static str {
+        match aim {
+            Aim::Sys(sys) => sys.name(),
+            Aim::Fd(slot) => self.game.fds[usize::from(slot)].map_or("fd", |i| i.name()),
         }
     }
 
@@ -195,11 +402,25 @@ impl App {
         ))
     }
 
+    /// What a tap at a screen position activates, if anything.
+    fn hit_at(&self, x: u16, y: u16) -> Option<Input> {
+        let at = Position::new(x, y);
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, i)| *i)
+    }
+
     /// True when walking on autopilot would be reckless.
     fn in_danger(&self) -> bool {
         let hunted = self.game.oom_killer().is_some()
             && self.game.oom_target().is_some_and(|t| t.is_player());
         hunted || self.game.hostile_visible()
+    }
+
+    pub(crate) fn walk_ms(&self) -> u32 {
+        self.profile.walk_ms
     }
 
     // ---- input -----------------------------------------------------------
@@ -209,31 +430,195 @@ impl App {
             self.quit = true;
             return;
         }
+        // A tap on something drawn as tappable becomes whatever it does.
+        let input = match input {
+            Input::TapCell { x, y } => self.hit_at(x, y).unwrap_or(input),
+            other => other,
+        };
         if let Some(overlay) = self.overlay.take() {
             if overlay == Overlay::ConfirmQuit && matches!(input, Input::Confirm | Input::Quit) {
+                self.viewer = None;
                 self.set_screen(Screen::Title);
             }
             // Any other input just dismisses the overlay.
             return;
         }
         match self.screen {
-            Screen::Title => match input {
-                Input::Confirm | Input::Restart | Input::TapCell { .. } => self.start_run(),
-                Input::Quit | Input::Cancel => self.quit = true,
+            Screen::Title => self.title_input(input),
+            Screen::Classes => self.classes_input(input),
+            Screen::Codex => self.codex_input(input),
+            Screen::History => self.history_input(input),
+            Screen::Settings => self.settings_input(input),
+            Screen::Play => match self.mode {
+                Mode::Normal => self.play_input(input),
+                Mode::Target { aim, cursor } => self.target_input(aim, cursor, input),
+            },
+            Screen::End => match input {
+                Input::Confirm | Input::Restart => self.start_run(false),
+                Input::TapCell { .. } if self.screen_ms >= END_SCREEN_GUARD_MS => {
+                    self.start_run(false)
+                }
+                Input::Quit | Input::Cancel => self.set_screen(Screen::Title),
                 Input::Help => self.overlay = Some(Overlay::Help),
                 _ => {}
             },
-            Screen::Play => match self.mode {
-                Mode::Normal => self.play_input(input),
-                Mode::Target { sys, cursor } => self.target_input(sys, cursor, input),
-            },
-            Screen::Dead | Screen::Won => match input {
-                Input::Confirm | Input::Restart => self.start_run(),
-                Input::TapCell { .. } if self.screen_ms >= END_SCREEN_GUARD_MS => self.start_run(),
-                Input::Quit | Input::Cancel => self.set_screen(Screen::Title),
-                _ => {}
-            },
+            Screen::Replay => self.replay_input(input),
         }
+    }
+
+    fn step_cursor(cursor: usize, len: usize, dir: Dir) -> usize {
+        match dir {
+            Dir::N | Dir::NE | Dir::NW => cursor.checked_sub(1).unwrap_or(len.saturating_sub(1)),
+            Dir::S | Dir::SE | Dir::SW => (cursor + 1) % len.max(1),
+            _ => cursor,
+        }
+    }
+
+    fn title_input(&mut self, input: Input) {
+        match input {
+            Input::Move(dir) => self.menu = Self::step_cursor(self.menu, TITLE_ITEMS.len(), dir),
+            Input::Pick(i) if usize::from(i) < TITLE_ITEMS.len() => {
+                self.menu = usize::from(i);
+                self.title_activate();
+            }
+            Input::Confirm => self.title_activate(),
+            Input::Restart => self.start_run(false),
+            Input::Quit | Input::Cancel => self.quit = true,
+            Input::Help => self.overlay = Some(Overlay::Help),
+            _ => {}
+        }
+    }
+
+    fn title_activate(&mut self) {
+        match TITLE_ITEMS[self.menu] {
+            TitleItem::Run => self.start_run(false),
+            TitleItem::Daily => self.start_run(true),
+            TitleItem::Class => {
+                self.class_cursor = Class::ALL
+                    .iter()
+                    .position(|c| *c == self.profile.class)
+                    .unwrap_or(0);
+                self.set_screen(Screen::Classes);
+            }
+            TitleItem::Codex => self.set_screen(Screen::Codex),
+            TitleItem::History => {
+                self.history_scroll = 0;
+                self.set_screen(Screen::History);
+            }
+            TitleItem::Settings => self.set_screen(Screen::Settings),
+            TitleItem::Quit => self.quit = true,
+        }
+    }
+
+    fn classes_input(&mut self, input: Input) {
+        match input {
+            Input::Move(dir) => {
+                self.class_cursor = Self::step_cursor(self.class_cursor, Class::ALL.len(), dir);
+            }
+            Input::Pick(i) if usize::from(i) < Class::ALL.len() => {
+                self.class_cursor = usize::from(i);
+                self.choose_class();
+            }
+            Input::Confirm => self.choose_class(),
+            Input::Cancel | Input::Quit => self.set_screen(Screen::Title),
+            _ => {}
+        }
+    }
+
+    fn choose_class(&mut self) {
+        let class = Class::ALL[self.class_cursor];
+        if self.profile.unlocked.contains(&class) {
+            self.profile.class = class;
+            self.dirty = true;
+            self.set_screen(Screen::Title);
+        }
+    }
+
+    pub(crate) fn codex_len(&self) -> usize {
+        match self.codex_tab {
+            0 => Kind::CODEX.len(),
+            1 => Syscall::ALL.len(),
+            2 => notsyncing_core::FdItem::ALL.len(),
+            3 => notsyncing_core::Perk::ALL.len(),
+            _ => Region::ALL.len(),
+        }
+    }
+
+    fn codex_input(&mut self, input: Input) {
+        let tabs = CODEX_TABS.len();
+        match input {
+            Input::Move(Dir::E) | Input::NextPanel => {
+                self.codex_tab = (self.codex_tab + 1) % tabs;
+                self.codex_row = 0;
+            }
+            Input::Move(Dir::W) => {
+                self.codex_tab = (self.codex_tab + tabs - 1) % tabs;
+                self.codex_row = 0;
+            }
+            Input::Tab(i) if usize::from(i) < tabs => {
+                self.codex_tab = usize::from(i);
+                self.codex_row = 0;
+            }
+            Input::Move(dir) => {
+                self.codex_row = Self::step_cursor(self.codex_row, self.codex_len(), dir);
+            }
+            Input::Pick(i) if usize::from(i) < self.codex_len() => self.codex_row = usize::from(i),
+            Input::Cancel | Input::Quit | Input::Confirm => self.set_screen(Screen::Title),
+            _ => {}
+        }
+    }
+
+    fn history_input(&mut self, input: Input) {
+        let len = self.profile.history.len();
+        match input {
+            Input::Move(Dir::S) => {
+                self.history_scroll = (self.history_scroll + 1).min(len.saturating_sub(1))
+            }
+            Input::Move(Dir::N) => self.history_scroll = self.history_scroll.saturating_sub(1),
+            Input::Cancel | Input::Quit | Input::Confirm => self.set_screen(Screen::Title),
+            _ => {}
+        }
+    }
+
+    fn settings_input(&mut self, input: Input) {
+        match input {
+            Input::Move(dir @ (Dir::N | Dir::S)) => {
+                self.settings_row = Self::step_cursor(self.settings_row, SETTINGS_ITEMS.len(), dir);
+            }
+            Input::Pick(i) if usize::from(i) < SETTINGS_ITEMS.len() => {
+                self.settings_row = usize::from(i);
+                self.settings_change();
+            }
+            Input::Confirm | Input::Move(Dir::E | Dir::W) => self.settings_change(),
+            Input::Cancel | Input::Quit => self.set_screen(Screen::Title),
+            _ => {}
+        }
+    }
+
+    fn settings_change(&mut self) {
+        match SETTINGS_ITEMS[self.settings_row] {
+            SettingsItem::Theme => {
+                self.profile.theme = self.profile.theme.next();
+                self.theme = self.profile.theme.theme();
+            }
+            SettingsItem::Walk => {
+                let i = WALK_SPEEDS
+                    .iter()
+                    .position(|(ms, _)| *ms == self.profile.walk_ms)
+                    .unwrap_or(1);
+                self.profile.walk_ms = WALK_SPEEDS[(i + 1) % WALK_SPEEDS.len()].0;
+            }
+            SettingsItem::Tips => self.profile.tips_on = !self.profile.tips_on,
+            SettingsItem::ResetTips => {
+                self.profile.tips.clear();
+                self.profile.tips_on = true;
+            }
+            SettingsItem::Back => {
+                self.set_screen(Screen::Title);
+                return;
+            }
+        }
+        self.dirty = true;
     }
 
     fn play_input(&mut self, input: Input) {
@@ -254,65 +639,95 @@ impl App {
                     self.act(Action::Descend);
                 }
             }
-            Input::Ability(index) => self.ability(index),
+            Input::Sys(sys) => self.begin(Aim::Sys(sys)),
+            Input::Fd(slot) => self.begin(Aim::Fd(slot)),
             Input::Cancel => self.travel.clear(),
             Input::Quit => self.overlay = Some(Overlay::ConfirmQuit),
             Input::Help => self.overlay = Some(Overlay::Help),
+            Input::Sheet => self.overlay = Some(Overlay::Sheet),
             Input::NextPanel => self.next_panel(),
-            Input::TapCell { x, y } => self.tap(x, y),
-            Input::Restart | Input::ForceQuit | Input::Other => {}
+            Input::Tab(i) => {
+                if let Some(panel) = Panel::ALL.get(usize::from(i)) {
+                    self.panel = *panel;
+                }
+            }
+            Input::TapCell { x, y } => self.tap_map(x, y),
+            Input::Restart | Input::ForceQuit | Input::Other | Input::Pick(_) => {}
         }
     }
 
-    fn ability(&mut self, index: u8) {
-        let Some(&sys) = Syscall::ALL.get(usize::from(index)) else {
-            return;
-        };
+    /// Makes a call or uses an item, opening the cursor first if it needs
+    /// a target.
+    fn begin(&mut self, aim: Aim) {
         self.travel.clear();
-        if !sys.targeted() {
-            self.act(match sys {
-                Syscall::Fork => Action::Fork,
-                _ => Action::Madvise,
+        let needs_target = self.aim_range(aim) > 0;
+        if !needs_target {
+            self.act(match aim {
+                Aim::Sys(sys) => Action::Sys(sys, None),
+                Aim::Fd(slot) => Action::UseFd(slot, None),
             });
             return;
         }
-        match self.game.targets(sys).first() {
-            Some(&cursor) => self.mode = Mode::Target { sys, cursor },
-            None => self.push_log(Level::Warn, format!("{}: nothing in range", sys.name())),
+        // Report why not, rather than opening a cursor with nowhere to go.
+        let refused = match aim {
+            Aim::Sys(sys) if !self.game.knows(sys) => Some(Errno::Enosys),
+            _ => None,
+        };
+        if let Some(errno) = refused {
+            self.push_log(
+                Tone::Warn,
+                format!(
+                    "{}: {} ({})",
+                    self.aim_name(aim),
+                    errno.text(),
+                    errno.name()
+                ),
+            );
+            return;
+        }
+        match self.aim_targets(aim).first() {
+            Some(&cursor) => self.mode = Mode::Target { aim, cursor },
+            None => self.push_log(
+                Tone::Warn,
+                format!("{}: nothing in range", self.aim_name(aim)),
+            ),
         }
     }
 
-    fn target_input(&mut self, sys: Syscall, cursor: Pos, input: Input) {
+    fn target_input(&mut self, aim: Aim, cursor: Pos, input: Input) {
         match input {
             Input::Move(dir) => {
                 let next = cursor.step(dir);
-                let in_reach = self.game.player_pos().cheb(next) <= sys.range();
+                let in_reach = self.game.player_pos().cheb(next) <= self.aim_range(aim);
                 if in_reach && self.game.map.in_bounds(next) {
-                    self.mode = Mode::Target { sys, cursor: next };
+                    self.mode = Mode::Target { aim, cursor: next };
                 }
             }
             Input::NextPanel => {
                 // Cycle through the sensible targets.
-                let targets = self.game.targets(sys);
+                let targets = self.aim_targets(aim);
                 let at = targets.iter().position(|t| *t == cursor);
                 let next = at.map_or(0, |i| (i + 1) % targets.len().max(1));
                 if let Some(&cursor) = targets.get(next) {
-                    self.mode = Mode::Target { sys, cursor };
+                    self.mode = Mode::Target { aim, cursor };
                 }
             }
-            Input::Confirm => self.fire(sys, cursor),
+            Input::Confirm => self.fire(aim, cursor),
             // Pressing the same key again fires at the suggested target.
-            Input::Ability(i) if Syscall::ALL.get(usize::from(i)) == Some(&sys) => {
-                self.fire(sys, cursor);
-            }
-            Input::Ability(i) => {
+            Input::Sys(sys) if aim == Aim::Sys(sys) => self.fire(aim, cursor),
+            Input::Fd(slot) if aim == Aim::Fd(slot) => self.fire(aim, cursor),
+            Input::Sys(sys) => {
                 self.mode = Mode::Normal;
-                self.ability(i);
+                self.begin(Aim::Sys(sys));
+            }
+            Input::Fd(slot) => {
+                self.mode = Mode::Normal;
+                self.begin(Aim::Fd(slot));
             }
             Input::TapCell { x, y } => match self.cell_at(x, y) {
                 Some(cell) => {
-                    self.mode = Mode::Target { sys, cursor: cell };
-                    self.fire(sys, cell);
+                    self.mode = Mode::Target { aim, cursor: cell };
+                    self.fire(aim, cell);
                 }
                 None => self.mode = Mode::Normal,
             },
@@ -322,12 +737,10 @@ impl App {
         }
     }
 
-    fn fire(&mut self, sys: Syscall, cursor: Pos) {
-        let action = match sys {
-            Syscall::Kill => Action::Kill(cursor),
-            Syscall::Mmap => Action::Mmap(cursor),
-            Syscall::Fork => Action::Fork,
-            Syscall::Madvise => Action::Madvise,
+    fn fire(&mut self, aim: Aim, cursor: Pos) {
+        let action = match aim {
+            Aim::Sys(sys) => Action::Sys(sys, Some(cursor)),
+            Aim::Fd(slot) => Action::UseFd(slot, Some(cursor)),
         };
         // A refused call leaves the cursor up so the aim can be corrected.
         if self.act(action) {
@@ -343,24 +756,7 @@ impl App {
         self.panel = Panel::ALL[(at + 1) % Panel::ALL.len()];
     }
 
-    fn tap(&mut self, x: u16, y: u16) {
-        let at = Position::new(x, y);
-        if let Some(&(_, panel)) = self.tab_areas.iter().find(|(r, _)| r.contains(at)) {
-            self.panel = panel;
-            return;
-        }
-        if let Some(area) = self.panel_area.filter(|r| r.contains(at)) {
-            if self.panel == Panel::Sys {
-                // Each row of the sys panel is one syscall.
-                let row = usize::from(y - area.y);
-                if row < Syscall::ALL.len() {
-                    self.ability(row as u8);
-                }
-            } else {
-                self.next_panel();
-            }
-            return;
-        }
+    fn tap_map(&mut self, x: u16, y: u16) {
         let Some(target) = self.cell_at(x, y) else {
             return;
         };
@@ -386,7 +782,11 @@ impl App {
         if !map.is_seen(target) || !map.passable(target) {
             return;
         }
-        let known = |p: Pos| map.is_seen(p) && map.passable(p);
+        // Walk only over ground that is known, and not through jump slots,
+        // which would carry the route somewhere else entirely.
+        let known = |p: Pos| {
+            map.is_seen(p) && map.passable(p) && (map.tiles[p] != Tile::Plt || p == target)
+        };
         let Some(mut route) = path::path(map.w(), map.h(), me, target, known) else {
             return;
         };
@@ -396,12 +796,53 @@ impl App {
         }
         route.reverse();
         self.travel = route;
-        self.travel_ms = TRAVEL_STEP_MS;
+        self.travel_ms = self.walk_ms();
+    }
+
+    fn replay_input(&mut self, input: Input) {
+        let Some(v) = self.viewer.as_mut() else {
+            self.set_screen(Screen::Title);
+            return;
+        };
+        match input {
+            Input::Wait | Input::Confirm => v.paused = !v.paused,
+            Input::Move(Dir::N) => v.speed = (v.speed + 1).min(REPLAY_SPEEDS.len() - 1),
+            Input::Move(Dir::S) => v.speed = v.speed.saturating_sub(1),
+            Input::Move(Dir::E) => {
+                v.paused = true;
+                self.replay_step();
+            }
+            Input::NextPanel => self.next_panel(),
+            Input::Tab(i) => {
+                if let Some(panel) = Panel::ALL.get(usize::from(i)) {
+                    self.panel = *panel;
+                }
+            }
+            Input::Help => self.overlay = Some(Overlay::Help),
+            Input::Sheet => self.overlay = Some(Overlay::Sheet),
+            Input::Cancel | Input::Quit => {
+                self.viewer = None;
+                self.set_screen(Screen::Title);
+            }
+            _ => {}
+        }
+    }
+
+    fn replay_step(&mut self) {
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        let Some(&action) = v.replay.actions.get(v.index) else {
+            return;
+        };
+        v.index += 1;
+        self.act(action);
     }
 
     // ---- time ------------------------------------------------------------
 
-    /// Advances animations and tap-to-walk by `dt_ms` of real time.
+    /// Advances animations, tap-to-walk and replay playback by `dt_ms` of
+    /// real time.
     pub fn tick(&mut self, dt_ms: u32) {
         self.screen_ms = self.screen_ms.saturating_add(dt_ms);
         for e in &mut self.effects {
@@ -409,14 +850,41 @@ impl App {
         }
         self.effects.retain(|e| e.ttl_ms > 0);
 
+        if self.screen == Screen::Replay && self.overlay.is_none() {
+            self.replay_tick(dt_ms);
+            return;
+        }
         if self.screen != Screen::Play || self.overlay.is_some() || self.travel.is_empty() {
             self.travel_ms = 0;
             return;
         }
+        let step = self.walk_ms();
         self.travel_ms = self.travel_ms.saturating_add(dt_ms);
-        while self.travel_ms >= TRAVEL_STEP_MS && !self.travel.is_empty() {
-            self.travel_ms -= TRAVEL_STEP_MS;
+        while self.travel_ms >= step && !self.travel.is_empty() {
+            self.travel_ms -= step;
             self.travel_step();
+        }
+    }
+
+    fn replay_tick(&mut self, dt_ms: u32) {
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        if v.paused {
+            v.acc_ms = 0;
+            return;
+        }
+        let step = REPLAY_SPEEDS[v.speed];
+        v.acc_ms = v.acc_ms.saturating_add(dt_ms);
+        let mut due = v.acc_ms / step;
+        v.acc_ms %= step;
+        while due > 0 {
+            due -= 1;
+            let before = self.viewer.as_ref().map_or(0, |v| v.index);
+            self.replay_step();
+            if self.viewer.as_ref().is_none_or(|v| v.index == before) {
+                break;
+            }
         }
     }
 
@@ -439,32 +907,57 @@ impl App {
 
     // ---- running the game --------------------------------------------------
 
-    fn start_run(&mut self) {
-        let seed = self.next_seed;
-        self.next_seed = rng::mix(seed);
-        self.game = Game::new(seed);
+    fn start_run(&mut self, daily: bool) {
+        let seed = if daily {
+            daily_seed(self.today)
+        } else {
+            let seed = self.next_seed;
+            self.next_seed = rng::mix(seed);
+            seed
+        };
+        self.daily = daily;
+        // Only the first attempt at a day's seed goes on the record as one.
+        self.daily_counts = daily && self.profile.last_daily != Some(self.today);
+        self.viewer = None;
+        self.game = Game::new(seed, self.profile.class);
+        self.reset_run_view();
+        self.recorded.clear();
+        self.unlocked_now.clear();
+        self.set_screen(Screen::Play);
+
+        let comm = self.game.class.comm();
+        self.push_log(
+            Tone::Kernel,
+            format!("Linux version 6.8.0-notsyncing (seed {seed:#018x})"),
+        );
+        self.push_log(
+            Tone::Kernel,
+            "watchdog: BUG: soft lockup - CPU#0 stuck for 22s!".into(),
+        );
+        self.push_log(
+            Tone::Info,
+            format!("{comm}[{PLAYER_PID}]: {}", self.game.region.intro()),
+        );
+        if daily {
+            let note = if self.daily_counts {
+                "daily run: this one counts"
+            } else {
+                "daily run: practice, today's is already on record"
+            };
+            self.push_log(Tone::Kernel, note.to_string());
+        }
+        self.tip(Tip::Start);
+        if self.profile.discover(&self.game) {
+            self.dirty = true;
+        }
+    }
+
+    fn reset_run_view(&mut self) {
         self.log.clear();
         self.effects.clear();
         self.panel = Panel::Dmesg;
         self.log_tick = 0;
         self.log_seq = 0;
-        self.set_screen(Screen::Play);
-
-        self.push_log(
-            Level::Kernel,
-            format!("Linux version 6.8.0-notsyncing (seed {seed:#018x})"),
-        );
-        self.push_log(
-            Level::Kernel,
-            "watchdog: BUG: soft lockup - CPU#0 stuck for 22s!".into(),
-        );
-        self.push_log(
-            Level::Info,
-            format!(
-                "sh[{PLAYER_PID}]: started in {}; find the exit >",
-                self.game.region.name()
-            ),
-        );
     }
 
     fn set_screen(&mut self, screen: Screen) {
@@ -477,46 +970,184 @@ impl App {
 
     /// Performs a player action. Returns whether it took any game time; a
     /// refused action (a wall, a failed syscall) does not.
-    fn act(&mut self, action: Action) -> bool {
-        if self.screen != Screen::Play {
+    pub(crate) fn act(&mut self, action: Action) -> bool {
+        if !matches!(self.screen, Screen::Play | Screen::Replay) || self.game.is_over() {
             return false;
         }
         let turns = self.game.stats.turns;
         let events = self.game.step(action);
+        let took_time = self.game.stats.turns != turns || self.game.is_over();
+        let live = self.viewer.is_none();
+        if took_time && live {
+            self.recorded.push(action);
+        }
+        let class = self.game.class;
         for event in &events {
-            match event {
-                Event::Hit { pos, .. } | Event::Signalled { pos, .. } | Event::Died { pos, .. } => {
-                    self.effect(*pos, EffectKind::Hit, HIT_MS);
-                }
-                Event::OomKill { pos, .. } => self.effect(*pos, EffectKind::Hit, DISSOLVE_MS),
-                Event::Teleported { to: pos, .. }
-                | Event::Forked { pos, .. }
-                | Event::Mapped { pos, .. }
-                | Event::OomInvoked { pos, .. } => self.effect(*pos, EffectKind::Spark, SPARK_MS),
-                Event::Reclaimed { cells } => {
-                    for cell in cells {
-                        self.effect(*cell, EffectKind::Dissolve, DISSOLVE_MS);
-                    }
-                }
-                _ => {}
+            self.animate(event);
+            if let Some((level, text)) = event.describe(class) {
+                self.push_log(level.into(), text);
             }
-            if let Some((level, text)) = event.describe() {
-                self.push_log(level, text);
+            if let Event::Descended { region, .. } = event {
+                self.push_log(Tone::Kernel, region.intro().to_string());
+            }
+            if live {
+                self.tip_for(event);
             }
         }
-        match self.game.state {
-            RunState::Playing => {}
-            RunState::Dead { .. } => self.set_screen(Screen::Dead),
-            RunState::Won => self.set_screen(Screen::Won),
+        if live {
+            self.tips_for_state();
+            if self.profile.discover(&self.game) {
+                self.dirty = true;
+            }
+            if self.game.is_over() {
+                self.finish_run();
+            }
         }
-        self.game.stats.turns != turns
+        took_time
+    }
+
+    fn finish_run(&mut self) {
+        let record = RunRecord::of(&self.game, self.today, self.daily_counts);
+        self.unlocked_now = self.profile.record(record);
+        self.dirty = true;
+        let replay = Replay::new(
+            self.game.seed,
+            self.game.class,
+            std::mem::take(&mut self.recorded),
+            self.game.state_hash(),
+        );
+        self.replay_out = serde_json::to_string(&replay).ok();
+        self.set_screen(Screen::End);
+    }
+
+    fn animate(&mut self, event: &Event) {
+        match event {
+            Event::Hit { pos, .. } | Event::Died { pos, .. } | Event::Deleted { pos, .. } => {
+                self.effect(*pos, EffectKind::Hit, HIT_MS);
+            }
+            Event::Shot { from, to, .. } | Event::Signalled { from, pos: to, .. } => {
+                for cell in line_between(*from, *to) {
+                    self.effect(cell, EffectKind::Beam, BEAM_MS);
+                }
+                self.effect(*to, EffectKind::Hit, HIT_MS);
+            }
+            Event::OomKill { pos, .. } => self.effect(*pos, EffectKind::Hit, DISSOLVE_MS),
+            Event::Lockup { .. } | Event::Caught { .. } => {
+                let me = self.game.player_pos();
+                self.effect(me, EffectKind::Hit, HIT_MS);
+            }
+            Event::Teleported { to: pos, .. }
+            | Event::Forked { pos, .. }
+            | Event::Mapped { pos, .. }
+            | Event::OomInvoked { pos, .. }
+            | Event::Traced { pos, .. }
+            | Event::Split { pos, .. }
+            | Event::Zombified { pos, .. }
+            | Event::Respawned { pos, .. }
+            | Event::IrqRaised { pos, .. }
+            | Event::GateOpened { pos } => self.effect(*pos, EffectKind::Spark, SPARK_MS),
+            Event::Piped { from, to }
+            | Event::Jumped { from, to }
+            | Event::Swapped { a: from, b: to, .. } => {
+                self.effect(*from, EffectKind::Spark, SPARK_MS);
+                self.effect(*to, EffectKind::Spark, SPARK_MS);
+            }
+            Event::Locked { cells } => {
+                for cell in cells {
+                    self.effect(*cell, EffectKind::Spark, SPARK_MS);
+                }
+            }
+            Event::Reclaimed { cells } => {
+                for cell in cells {
+                    self.effect(*cell, EffectKind::Dissolve, DISSOLVE_MS);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn effect(&mut self, pos: Pos, kind: EffectKind, ttl_ms: u32) {
         self.effects.push(Effect { pos, ttl_ms, kind });
     }
 
-    fn push_log(&mut self, level: Level, text: String) {
+    // ---- tips --------------------------------------------------------------
+
+    fn tip(&mut self, tip: Tip) {
+        if !self.profile.tips_on || self.viewer.is_some() {
+            return;
+        }
+        if self.profile.tips.insert(tip) {
+            self.push_log(Tone::Tip, format!("tip: {}", tip.text()));
+            self.dirty = true;
+        }
+    }
+
+    fn tip_for(&mut self, event: &Event) {
+        let tip = match event {
+            Event::Woke {
+                kind: Kind::Leak, ..
+            } => Tip::Leak,
+            Event::Woke { .. } => Tip::Hostile,
+            Event::Picked { .. } => Tip::Pages,
+            Event::Pressure { stage: 1, .. } => Tip::Pressure,
+            Event::Pressure { .. } => Tip::Critical,
+            Event::Reclaimed { .. } => Tip::Reclaim,
+            Event::OomInvoked {
+                target_kind: Kind::Player,
+                ..
+            } => Tip::OomYou,
+            Event::OomInvoked { .. } => Tip::OomOther,
+            Event::Learned { .. } => Tip::ManPage,
+            Event::GotFd { .. } => Tip::Fd,
+            Event::GotPerk { .. } => Tip::Perk,
+            Event::Denied {
+                why: Denial::GateShut,
+            } => Tip::Gate,
+            Event::Denied {
+                why: Denial::Deadlocked,
+            } => Tip::Deadlock,
+            Event::Denied {
+                why: Denial::Atomic,
+            } => Tip::NoWait,
+            Event::Zombified { .. } => Tip::Zombie,
+            Event::ChildDied { .. } => Tip::ChildDied,
+            Event::Descended {
+                region: Region::Libs,
+                ..
+            } => Tip::JumpSlot,
+            Event::Descended {
+                region: Region::Irq,
+                ..
+            } => Tip::NoWait,
+            Event::Descended {
+                region: Region::Ring,
+                ..
+            } => Tip::Watchdog,
+            Event::Descended {
+                region: Region::Gate,
+                ..
+            } => Tip::Gate,
+            _ => return,
+        };
+        self.tip(tip);
+    }
+
+    fn tips_for_state(&mut self) {
+        let p = self.game.player();
+        if p.rss * 100 < p.rss_max * 60 && self.game.class.uses_pages() {
+            self.tip(Tip::Hurt);
+        }
+        if self.game.spinning() {
+            self.tip(Tip::Spinlock);
+        }
+        if self.game.cpu <= 1 && self.game.stats.syscalls > 0 {
+            self.tip(Tip::Quantum);
+        }
+    }
+
+    // ---- the log -----------------------------------------------------------
+
+    pub(crate) fn push_log(&mut self, tone: Tone, text: String) {
         let tick = self.game.tick;
         if tick != self.log_tick {
             self.log_tick = tick;
@@ -528,10 +1159,68 @@ impl App {
         self.log.push_back(LogLine {
             stamp: format!("[{tick:>5}.{frac:03}]"),
             text,
-            level,
+            tone,
         });
         while self.log.len() > LOG_CAPACITY {
             self.log.pop_front();
         }
+    }
+
+    /// A one-line summary of the run, for pasting somewhere.
+    pub fn share_line(&self) -> String {
+        let g = &self.game;
+        let what = if self.daily {
+            format!("daily {}", crate::profile::date_string(self.today))
+        } else {
+            format!("seed {:#x}", g.seed)
+        };
+        let ending = match g.state {
+            RunState::Won => "escaped".to_string(),
+            RunState::Dead { by } => format!("killed by {}", by.name()),
+            RunState::Playing => "still running".to_string(),
+        };
+        format!(
+            "notsyncing {what} · {} · depth {}/{} · {} ticks · {ending}",
+            g.class.comm(),
+            g.depth,
+            notsyncing_core::FINAL_DEPTH,
+            g.tick
+        )
+    }
+
+    /// The label of an fd slot as shown to the player.
+    pub(crate) fn fd_number(slot: usize) -> usize {
+        slot + FD_BASE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_run_between_their_ends() {
+        assert!(line_between(Pos::new(0, 0), Pos::new(1, 1)).is_empty());
+        assert_eq!(
+            line_between(Pos::new(0, 0), Pos::new(4, 0)),
+            [Pos::new(1, 0), Pos::new(2, 0), Pos::new(3, 0)]
+        );
+        assert_eq!(
+            line_between(Pos::new(3, 3), Pos::new(0, 0)),
+            [Pos::new(2, 2), Pos::new(1, 1)]
+        );
+        // Any line is a chain of adjacent cells from one end to the other.
+        let (a, b) = (Pos::new(2, 9), Pos::new(11, 4));
+        let mut prev = a;
+        for cell in line_between(a, b).into_iter().chain([b]) {
+            assert_eq!(prev.cheb(cell), 1, "{prev:?} -> {cell:?}");
+            prev = cell;
+        }
+    }
+
+    #[test]
+    fn the_daily_seed_changes_every_day_and_only_then() {
+        assert_eq!(daily_seed(20_000), daily_seed(20_000));
+        assert_ne!(daily_seed(20_000), daily_seed(20_001));
     }
 }

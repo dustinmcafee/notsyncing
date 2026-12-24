@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 notsyncing-core.workspace = true
 ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

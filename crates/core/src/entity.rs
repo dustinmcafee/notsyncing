@@ -1,6 +1,6 @@
 //! Processes: the player and everything else that takes turns.
 
-use crate::content::{FLOOR_RAM, Faction, Kind};
+use crate::content::{FLOOR_RAM, Faction, Kind, Loot};
 use crate::grid::Pos;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,14 @@ pub struct Entity {
     pub awake: bool,
     /// Turns taken so far.
     pub age: u32,
+    /// Turns left fighting for the player under `ptrace`.
+    pub puppet: u16,
+    /// A countdown whose meaning depends on the kind.
+    pub timer: u16,
+    /// The other half of a mutex pair, or 0.
+    pub link: Pid,
+    /// The post of a daemon, or of the daemon a zombie used to be.
+    pub home: Pos,
 }
 
 impl Entity {
@@ -43,6 +51,10 @@ impl Entity {
             vruntime: now,
             awake: kind.faction() != Faction::Hostile,
             age: 0,
+            puppet: 0,
+            timer: 0,
+            link: 0,
+            home: pos,
         }
     }
 
@@ -50,15 +62,19 @@ impl Entity {
         self.kind == Kind::Player
     }
 
+    /// Which side it is on right now. A traced hostile counts as an ally.
     pub fn faction(&self) -> Faction {
-        self.kind.faction()
+        match self.kind.faction() {
+            Faction::Hostile if self.puppet > 0 => Faction::Ally,
+            faction => faction,
+        }
     }
 
     pub fn is_hostile(&self) -> bool {
         self.faction() == Faction::Hostile
     }
 
-    /// The player or one of their forks.
+    /// The player, one of their forks, or something they have traced.
     pub fn is_friend(&self) -> bool {
         matches!(self.faction(), Faction::Player | Faction::Ally)
     }
@@ -67,26 +83,20 @@ impl Entity {
         self.faction() == Faction::Kernel
     }
 
-    pub fn comm(&self) -> &'static str {
-        self.kind.comm()
-    }
-
     pub fn glyph(&self) -> char {
         self.kind.glyph()
     }
 
-    /// The more memory a process holds, the likelier the OOM killer picks
-    /// it: its share of the floor's memory, scaled to 0..=1000 as the kernel
-    /// does. Kernel threads have no score and are never picked.
-    pub fn oom_score(&self) -> Option<i32> {
-        (!self.is_kernel()).then(|| (self.rss.max(0) * 1000 / FLOOR_RAM).clamp(0, 1000))
+    /// Share of the floor's memory, scaled to 0..=1000 as the kernel does.
+    /// `None` for kinds the OOM killer never picks.
+    pub fn base_oom_score(&self) -> Option<i32> {
+        (!self.kind.oom_immune()).then(|| (self.rss.max(0) * 1000 / FLOOR_RAM).clamp(0, 1000))
     }
 }
 
-/// Free page frames lying on the floor. Walking over them maps them into
-/// your address space.
+/// Something lying on the floor. Walking over it picks it up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pickup {
     pub pos: Pos,
-    pub pages: i32,
+    pub loot: Loot,
 }
