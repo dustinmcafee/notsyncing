@@ -1,0 +1,24 @@
+[package]
+name = "notsyncing-android"
+description = "JNI layer for the Android build of Not Syncing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "notsyncing"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+notsyncing-core.workspace = true
+notsyncing-ui.workspace = true
+notsyncing-render.workspace = true
+jni = "0.21"
+
+# JNI entry points cannot be written without `unsafe`, so this crate does not
+# inherit the workspace's outright ban. It is denied by default and allowed
+# only where the reason is written down.
+[lints.rust]
+unsafe_code = "deny"
