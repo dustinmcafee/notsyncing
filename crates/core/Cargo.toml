@@ -1,0 +1,14 @@
+[package]
+name = "notsyncing-core"
+description = "Deterministic simulation for Not Syncing, a roguelike set inside a dying kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

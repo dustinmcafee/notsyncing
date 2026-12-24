@@ -1,0 +1,15 @@
+[package]
+name = "notsyncing-ui"
+description = "Backend-agnostic screens and input handling for Not Syncing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+notsyncing-core.workspace = true
+ratatui.workspace = true
+
+[lints]
+workspace = true

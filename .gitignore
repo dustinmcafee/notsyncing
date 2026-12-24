@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+/crates/web/dist
+*.replay

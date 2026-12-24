@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/ui", "crates/term"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Dustin McAfee"]
+repository = "https://github.com/dustinmcafee/notsyncing"
+
+[workspace.dependencies]
+notsyncing-core = { path = "crates/core" }
+notsyncing-ui = { path = "crates/ui" }
+serde = { version = "1", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
