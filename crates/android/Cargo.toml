@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 notsyncing-core.workspace = true
 notsyncing-ui.workspace = true
 notsyncing-render.workspace = true
-jni = "0.21"
+jni = "0.22"
 
 # JNI entry points cannot be written without `unsafe`, so this crate does not
 # inherit the workspace's outright ban. It is denied by default and allowed
