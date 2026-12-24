@@ -749,3 +749,133 @@ fn targets_are_only_offered_where_the_call_would_work() {
         g.step(a);
     }
 }
+
+#[test]
+fn mmap_bridges_reclaimed_ground_a_run_at_a_time() {
+    let mut g = bare_game(3);
+    learn(&mut g, Syscall::Mmap);
+    let me = g.player_pos();
+    // A direction with a long straight stretch of floor to take away.
+    let dir = Dir::ALL
+        .into_iter()
+        .find(|d| {
+            (1..=6).all(|i| {
+                let mut p = me;
+                for _ in 0..i {
+                    p = p.step(*d);
+                }
+                g.map.tiles[p] == Tile::Floor && g.map.interior(p)
+            })
+        })
+        .expect("room to run");
+    let cells: Vec<Pos> = (1..=6)
+        .scan(me, |p, _| {
+            *p = p.step(dir);
+            Some(*p)
+        })
+        .collect();
+    for &c in &cells {
+        g.map.tiles[c] = Tile::Void;
+    }
+
+    // One call, one price, four cells in a line.
+    assert_eq!(MMAP_RUN, 4);
+    let kmem = g.kmem_q;
+    assert_eq!(
+        g.check(Syscall::Mmap, Some(cells[0])),
+        Ok(Syscall::Mmap.cost())
+    );
+    let ev = g.step(sys_at(Syscall::Mmap, cells[0]));
+    assert!(
+        matches!(ev[0], Event::Mapped { pos, was_wall: false, pages: 4, .. } if pos == cells[0])
+    );
+    let also: Vec<Pos> = ev
+        .iter()
+        .filter_map(|e| {
+            if let Event::MappedAlso { pos } = e {
+                Some(*pos)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(also, cells[1..4]);
+    for &c in &cells[..4] {
+        assert_eq!(g.map.tiles[c], Tile::Floor);
+        assert!(g.map.is_seen(c));
+    }
+    assert_eq!(g.map.tiles[cells[4]], Tile::Void, "and no further");
+    assert_eq!(g.cpu, CPU_MAX - Syscall::Mmap.cost());
+    // Every page mapped is memory in use.
+    assert_eq!(g.kmem_q, kmem + 4);
+    assert_eq!(
+        ev[0].describe(Class::Sh).unwrap().1,
+        format!("mmap: mapped 4 pages at {:#010x}", g.addr(cells[0]))
+    );
+
+    // The run stops at whatever is not void: here, somebody standing on it.
+    for &c in &cells {
+        g.map.tiles[c] = Tile::Void;
+    }
+    let blocker = spawn_at(&mut g, Kind::Mutex, cells[2]);
+    g.entity_mut(blocker).unwrap().awake = false;
+    g.cpu = CPU_MAX;
+    let ev = g.step(sys_at(Syscall::Mmap, cells[0]));
+    assert!(matches!(ev[0], Event::Mapped { pages: 2, .. }));
+    assert_eq!(g.map.tiles[cells[3]], Tile::Void);
+
+    // Off the eight straight lines from the player there is no line to
+    // carry on along: a knight's move away is a single page.
+    let mut g = bare_game(3);
+    learn(&mut g, Syscall::Mmap);
+    let me = g.player_pos();
+    let (off, beyond) = [
+        (2, 1),
+        (1, 2),
+        (-2, 1),
+        (-1, 2),
+        (2, -1),
+        (1, -2),
+        (-2, -1),
+        (-1, -2),
+    ]
+    .into_iter()
+    .map(|(dx, dy): (i32, i32)| {
+        (
+            Pos::new(me.x + dx, me.y + dy),
+            Pos::new(me.x + dx + dx.signum(), me.y + dy + dy.signum()),
+        )
+    })
+    .find(|(a, b)| {
+        g.map.interior(*a)
+            && g.map.interior(*b)
+            && g.map.tiles[*a] == Tile::Floor
+            && g.map.tiles[*b] == Tile::Floor
+    })
+    .expect("room off the straight lines");
+    g.map.tiles[off] = Tile::Void;
+    g.map.tiles[beyond] = Tile::Void;
+    let ev = g.step(sys_at(Syscall::Mmap, off));
+    assert!(matches!(ev[0], Event::Mapped { pages: 1, .. }), "{ev:?}");
+    assert_eq!(g.map.tiles[off], Tile::Floor);
+    assert_eq!(g.map.tiles[beyond], Tile::Void);
+
+    // A wall is always a single page.
+    let mut g = bare_game(3);
+    learn(&mut g, Syscall::Mmap);
+    let wall = g
+        .targets(Syscall::Mmap)
+        .into_iter()
+        .find(|p| g.map.tiles[*p] == Tile::Wall)
+        .expect("a wall in reach");
+    let ev = g.step(sys_at(Syscall::Mmap, wall));
+    assert!(matches!(
+        ev[0],
+        Event::Mapped {
+            was_wall: true,
+            pages: 1,
+            ..
+        }
+    ));
+    assert!(!any(&ev, |e| matches!(e, Event::MappedAlso { .. })));
+}

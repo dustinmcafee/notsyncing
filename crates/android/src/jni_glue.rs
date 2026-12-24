@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-/// Runs `f` on the running game, if there is one. A poisoned lock (a panic
-/// during an earlier call) is treated as no game rather than crashing the
-/// activity.
+/// Runs `f` on the running game, if there is one. A panic inside a call
+/// from Java cannot unwind into the JVM: it aborts the process, which is
+/// memory-safe and is what a bug here should do. So the lock is never found
+/// poisoned in practice; if it ever were, that is treated as no game.
 fn with<T>(default: T, f: impl FnOnce(&mut Session) -> T) -> T {
     match SESSION.lock() {
         Ok(mut guard) => guard.as_mut().map_or(default, f),

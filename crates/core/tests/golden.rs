@@ -18,12 +18,12 @@ use notsyncing_core::{Class, Game, Replay};
 
 /// (seed, class, actions, final depth, final tick, final state hash)
 const GOLDEN: [(u64, Class, usize, u32, u32, u64); 6] = [
-    (1000, Class::Sh, 1039, 8, 899, 0xd684c14ed1b1d98e),
-    (1001, Class::Daemon, 1147, 8, 1146, 0x5b9110e837f430ac),
-    (1002, Class::Cron, 730, 7, 634, 0x6dd73589ecb6264f),
-    (1003, Class::Python, 704, 6, 990, 0x7f0a33a4b04d095f),
-    (1004, Class::Rust, 804, 5, 740, 0xdd4a77378e45d89d),
-    (1005, Class::Kthread, 967, 8, 954, 0x1119149111fe30dc),
+    (1000, Class::Sh, 356, 3, 326, 0x5c265114871257bf),
+    (1001, Class::Daemon, 1049, 8, 1048, 0xb1ab7384356d3776),
+    (1002, Class::Cron, 857, 8, 742, 0x221e77916731521a),
+    (1003, Class::Python, 685, 6, 1001, 0x8db143ab19c4eb51),
+    (1004, Class::Rust, 880, 5, 810, 0xabb3481a51d001c6),
+    (1005, Class::Kthread, 898, 8, 885, 0xbf1c991f2ae0b722),
 ];
 
 #[test]

@@ -59,28 +59,32 @@ fn today() -> u32 {
 
 fn translate(event: Event) -> Option<Input> {
     match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Some(Input::ForceQuit)
-            }
-            KeyCode::Char(c) => Some(Input::from_char(c).unwrap_or(Input::Other)),
-            KeyCode::Up => Some(Input::Move(Dir::N)),
-            KeyCode::Down => Some(Input::Move(Dir::S)),
-            KeyCode::Left => Some(Input::Move(Dir::W)),
-            KeyCode::Right => Some(Input::Move(Dir::E)),
-            KeyCode::Home => Some(Input::Move(Dir::NW)),
-            KeyCode::PageUp => Some(Input::Move(Dir::NE)),
-            KeyCode::End => Some(Input::Move(Dir::SW)),
-            KeyCode::PageDown => Some(Input::Move(Dir::SE)),
-            KeyCode::Enter => Some(Input::Confirm),
-            KeyCode::Esc => Some(Input::Cancel),
-            KeyCode::Tab => Some(Input::NextPanel),
-            KeyCode::F(1) => Some(Input::Help),
-            KeyCode::Backspace | KeyCode::Delete | KeyCode::Insert | KeyCode::F(_) => {
-                Some(Input::Other)
-            }
-            _ => None,
-        },
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let input = match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(Input::ForceQuit)
+                }
+                KeyCode::Char(c) => Some(Input::from_char(c).unwrap_or(Input::Other)),
+                KeyCode::Up => Some(Input::Move(Dir::N)),
+                KeyCode::Down => Some(Input::Move(Dir::S)),
+                KeyCode::Left => Some(Input::Move(Dir::W)),
+                KeyCode::Right => Some(Input::Move(Dir::E)),
+                KeyCode::Home => Some(Input::Move(Dir::NW)),
+                KeyCode::PageUp => Some(Input::Move(Dir::NE)),
+                KeyCode::End => Some(Input::Move(Dir::SW)),
+                KeyCode::PageDown => Some(Input::Move(Dir::SE)),
+                KeyCode::Enter => Some(Input::Confirm),
+                KeyCode::Esc => Some(Input::Cancel),
+                KeyCode::Tab => Some(Input::NextPanel),
+                KeyCode::F(1) => Some(Input::Help),
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Insert | KeyCode::F(_) => {
+                    Some(Input::Other)
+                }
+                _ => None,
+            };
+            input.map(|i| i.with_shift(shift))
+        }
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
             Some(Input::TapCell {
                 x: m.column,
@@ -194,9 +198,9 @@ fn main() -> ExitCode {
         profile: storage.load_profile(),
     });
     if let Some(path) = &args.replay {
-        let json = match std::fs::read_to_string(path) {
+        let json = match storage::read_recording(path) {
             Ok(json) => json,
-            Err(e) => return fail(format!("{}: {e}", path.display())),
+            Err(e) => return fail(e),
         };
         if let Err(e) = app.load_replay(&json) {
             return fail(format!("{}: {e}", path.display()));

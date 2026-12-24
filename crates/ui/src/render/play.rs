@@ -74,7 +74,7 @@ impl App {
         }
         let tags = self.status_tags();
         if tags.is_empty() {
-            return Line::styled(" c status  ? help ", t.dim());
+            return Line::styled(" s explore  c status  ? help  Esc menu ", t.dim());
         }
         let mut spans = vec![Span::styled(" ", t.border())];
         for tag in &tags {

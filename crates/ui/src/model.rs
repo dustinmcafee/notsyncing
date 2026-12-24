@@ -5,8 +5,8 @@
 //! once, so the two cannot disagree.
 
 use crate::app::{
-    Aim, App, CODEX_TABS, Effect, Floater, LogLine, Mode, SETTINGS_ITEMS, SettingsItem,
-    TITLE_ITEMS, TitleItem,
+    Aim, App, CODEX_TABS, Effect, Floater, LogLine, Mode, PAUSE_ITEMS, PauseItem, SETTINGS_ITEMS,
+    SettingsItem, TITLE_ITEMS, TitleItem,
 };
 use crate::profile::{Profile, RunRecord, WALK_SPEEDS, date_string};
 use crate::theme::Tone;
@@ -217,6 +217,36 @@ impl App {
             .collect()
     }
 
+    /// The rows of the pause menu, with the current value of each setting.
+    pub fn pause_rows(&self) -> Vec<MenuRow> {
+        let settings = self.settings_rows();
+        let setting = |item: SettingsItem| {
+            let at = SETTINGS_ITEMS.iter().position(|i| *i == item).unwrap_or(0);
+            settings[at].detail.clone()
+        };
+        PAUSE_ITEMS
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let (label, detail) = match item {
+                    PauseItem::Resume => ("resume", String::new()),
+                    PauseItem::Help => ("keys", String::new()),
+                    PauseItem::Status => ("status", String::new()),
+                    PauseItem::Theme => ("theme", setting(SettingsItem::Theme)),
+                    PauseItem::Walk => ("walk speed", setting(SettingsItem::Walk)),
+                    PauseItem::Tips => ("tips", setting(SettingsItem::Tips)),
+                    PauseItem::Abandon => ("abandon run", "back to the title".to_string()),
+                    PauseItem::Exit => ("quit", "leave the game".to_string()),
+                };
+                MenuRow {
+                    label,
+                    detail,
+                    selected: i == self.pause_row,
+                }
+            })
+            .collect()
+    }
+
     /// Finished runs, newest first, from the scroll position on.
     pub fn history_rows(&self) -> impl Iterator<Item = &RunRecord> {
         self.profile.history.iter().rev().skip(self.history_scroll)
@@ -243,6 +273,13 @@ impl App {
         if g.spinning() {
             tags.push(Tag {
                 text: "SPINNING".to_string(),
+                tone: Tone::Bad,
+                alarm: true,
+            });
+        }
+        if let Some(left) = g.panic_in() {
+            tags.push(Tag {
+                text: format!("PANIC in {left}t"),
                 tone: Tone::Bad,
                 alarm: true,
             });
@@ -296,13 +333,15 @@ impl App {
         }
         let target = g.oom_target()?;
         let hunting = g.oom_killer().is_some();
-        if !hunting && g.pressure() < KSWAPD_ON {
+        let forecast = g.ticks_to_oom();
+        if !hunting && forecast.is_none() && g.pressure() < KSWAPD_ON {
             return None;
         }
-        let text = if hunting {
-            format!("K hunting {}", self.who(target))
-        } else {
-            format!("oom> {}", self.who(target))
+        let text = match (hunting, forecast) {
+            (true, _) => format!("K hunting {}", self.who(target)),
+            // How long is left, if nothing changes.
+            (false, Some(ticks)) => format!("oom> {} ~{ticks}t", self.who(target)),
+            (false, None) => format!("oom> {}", self.who(target)),
         };
         Some((text, hunting, target.is_player()))
     }

@@ -137,6 +137,12 @@ pub enum Event {
         pos: Pos,
         addr: u32,
         was_wall: bool,
+        /// How many cells the call mapped, this one included.
+        pages: u32,
+    },
+    /// Another cell of the same mapping.
+    MappedAlso {
+        pos: Pos,
     },
     Madvised {
         dropped: i32,
@@ -253,6 +259,9 @@ pub enum Event {
     Reclaimed {
         cells: Vec<Pos>,
     },
+    /// kswapd has freed all it can on this floor. The map stops dissolving,
+    /// and nothing holds pressure back any more.
+    ReclaimSpent,
     OomInvoked {
         target: Pid,
         target_kind: Kind,
@@ -269,6 +278,13 @@ pub enum Event {
     OomDone {
         permille: i32,
     },
+    /// Memory is gone and nothing can be killed for it: the machine will
+    /// panic in this many ticks.
+    PanicSoon {
+        left: u32,
+    },
+    /// It did.
+    Panic,
 }
 
 /// How a log line should be coloured.
@@ -296,7 +312,10 @@ impl Event {
     pub fn describe(&self, class: Class) -> Option<(Level, String)> {
         let comm = class.comm();
         Some(match *self {
-            Event::Moved { .. } | Event::Bump { .. } | Event::Reclaimed { .. } => return None,
+            Event::Moved { .. }
+            | Event::Bump { .. }
+            | Event::Reclaimed { .. }
+            | Event::MappedAlso { .. } => return None,
             Event::Hit {
                 attacker,
                 attacker_kind,
@@ -468,12 +487,18 @@ impl Event {
                 Level::Good,
                 format!("fork: child {comm}[{child}] has {rss}M"),
             ),
-            Event::Mapped { addr, was_wall, .. } => (
+            Event::Mapped {
+                addr,
+                was_wall,
+                pages,
+                ..
+            } => (
                 Level::Info,
-                format!(
-                    "mmap: mapped {addr:#010x}{}",
-                    if was_wall { " (MAP_FIXED)" } else { "" }
-                ),
+                match (was_wall, pages) {
+                    (true, _) => format!("mmap: mapped {addr:#010x} (MAP_FIXED)"),
+                    (false, 1) => format!("mmap: mapped {addr:#010x}"),
+                    (false, n) => format!("mmap: mapped {n} pages at {addr:#010x}"),
+                },
             ),
             Event::Madvised { dropped, rss } => (
                 Level::Info,
@@ -604,6 +629,18 @@ impl Event {
                         kind.comm()
                     }
                 ),
+            ),
+            Event::ReclaimSpent => (
+                Level::Warn,
+                "kswapd0: nothing left to reclaim. Pressure will only climb now".to_string(),
+            ),
+            Event::PanicSoon { left } => (
+                Level::Bad,
+                format!("Out of memory and no killable processes: panic in {left} ticks. Leave"),
+            ),
+            Event::Panic => (
+                Level::Bad,
+                "Kernel panic - not syncing: Out of memory and no killable processes".to_string(),
             ),
             Event::OomDone { permille } => (
                 Level::Kernel,

@@ -9,7 +9,7 @@ mod items;
 mod memory;
 mod syscalls;
 
-use super::memory::{OOM_SPAWN_RING, RECLAIM_CREDIT_MB};
+use super::memory::OOM_SPAWN_RING;
 use super::*;
 use crate::content::*;
 use crate::entity::{OOM_KILLER_PID, Pickup, Pid};
@@ -152,7 +152,7 @@ fn lonely_game(seed: u64) -> Game {
 fn set_pressure(g: &mut Game, permille: i32) {
     let target_mb = (permille * FLOOR_RAM + 999) / 1000;
     g.kmem_q = (target_mb - g.process_rss()) * 4;
-    g.kmem_floor_q = g.kmem_q - RECLAIM_CREDIT_MB * 4;
+    g.reclaim_left = g.region.reclaim_credit_mb() * 4;
     assert!(g.pressure() >= permille);
     assert!(g.pressure() <= permille + 4);
 }

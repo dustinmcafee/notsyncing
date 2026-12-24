@@ -115,7 +115,7 @@ impl Syscall {
         match self {
             Syscall::Fork => "child takes 1/4 of your RES",
             Syscall::Kill => "damage a process you see",
-            Syscall::Mmap => "void or wall into floor",
+            Syscall::Mmap => "bridge void, or open a wall",
             Syscall::Madvise => "shed 1/4 RES, lower OOM",
             Syscall::Nice => "more turns, bigger target",
             Syscall::Mlock => "pin the ground around you",
@@ -137,7 +137,7 @@ impl Syscall {
                 "Signal a process you can see. Heavy damage at range. Holding CAP_KILL makes it SIGKILL."
             }
             Syscall::Mmap => {
-                "Map a page: turn a nearby void or wall cell into floor. The way across ground that has been reclaimed, and through walls at a higher price."
+                "Map pages: turn nearby void into floor, four cells at a time in a straight line away from you, or one cell of wall at a higher price. The way back across ground that has been reclaimed."
             }
             Syscall::Madvise => {
                 "MADV_DONTNEED. Give back a quarter of your memory. It costs no quantum, only health and the strength that goes with it, and it is the quickest way to stop being the biggest process on the floor."
@@ -171,6 +171,8 @@ impl Syscall {
 }
 
 pub const MMAP_WALL_COST: i32 = 4;
+/// One `mmap` over reclaimed ground maps up to this many cells in a line.
+pub const MMAP_RUN: usize = 4;
 /// Damage range of `kill`.
 pub const KILL_DAMAGE: (i32, i32) = (7, 11);
 /// `kill` does this many times the damage while CAP_KILL is held.

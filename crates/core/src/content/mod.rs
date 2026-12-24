@@ -20,6 +20,11 @@ pub const FLOOR_RAM: i32 = 256;
 /// more than this on to a floor and it starts that much fuller; carry less
 /// and there is room to spare.
 pub const NOMINAL_PLAYER_RSS: i32 = 48;
+/// How far ahead the arrival of the OOM killer is forecast, in ticks.
+pub const OOM_FORECAST: u32 = 60;
+/// With memory exhausted and no killable process, the machine lasts this
+/// many more ticks.
+pub const PANIC_GRACE: u32 = 40;
 /// Pressure, in permille, at which kswapd starts reclaiming the map.
 pub const KSWAPD_ON: i32 = 600;
 /// Pressure at which the log warns that the OOM killer is close.
@@ -41,13 +46,17 @@ const _: () = {
     }
 };
 
+/// kswapd never takes more cells than this in one tick, before the region's
+/// multiplier: the map goes steadily, not all at once.
+pub const RECLAIM_MAX_RATE: usize = 3;
+
 /// How many cells kswapd reclaims in one tick at a given pressure, before
 /// the region's multiplier.
 pub fn reclaim_rate(pressure: i32) -> usize {
     if pressure < KSWAPD_ON {
         0
     } else {
-        1 + ((pressure - KSWAPD_ON) / 50) as usize
+        (1 + ((pressure - KSWAPD_ON) / 100) as usize).min(RECLAIM_MAX_RATE)
     }
 }
 

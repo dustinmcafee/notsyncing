@@ -83,7 +83,7 @@ static CRON: ClassSpec = ClassSpec {
 static PYTHON: ClassSpec = ClassSpec {
     comm: "python3",
     rss: 72,
-    atk: (3, 7),
+    atk: (4, 8),
     nice: 5,
     kit: [
         Syscall::Kill,
@@ -92,7 +92,7 @@ static PYTHON: ClassSpec = ClassSpec {
         Syscall::Madvise,
     ],
     blurb: "Enormous and slow, and it hits like an import of numpy.",
-    passive: "The GIL: it cannot fork. It is always the biggest thing in the room.",
+    passive: "The GIL: it cannot fork. Always the biggest thing in the room, so it starts with a swapfile to hide in.",
     unlock: "Reap 30 processes in one run.",
 };
 
@@ -114,7 +114,7 @@ static KTHREAD: ClassSpec = ClassSpec {
     nice: 0,
     kit: [Syscall::Kill, Syscall::Mmap, Syscall::Mlock, Syscall::Nice],
     blurb: "Part of the kernel. The OOM killer walks straight past it.",
-    passive: "No OOM score. Cannot fork or use free pages; mends slowly on its own.",
+    passive: "No OOM score, but with nothing left to kill the machine panics. Cannot fork or use free pages; mends slowly on its own.",
     unlock: "Transmit yourself off the box.",
 };
 
@@ -150,6 +150,12 @@ impl Class {
     /// The OOM killer never picks this class.
     pub fn oom_immune(self) -> bool {
         self == Class::Kthread
+    }
+
+    /// What it holds in fd 3 when a run starts.
+    pub fn start_fd(self) -> Option<super::FdItem> {
+        // The biggest thing on every floor needs somewhere to hide.
+        (self == Class::Python).then_some(super::FdItem::Swapfile)
     }
 
     /// Free pages are of no use to a kernel thread.

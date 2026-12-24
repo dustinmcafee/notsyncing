@@ -5,14 +5,14 @@ use crate::input::Input;
 use crate::profile::{Profile, RunRecord, WALK_SPEEDS};
 use crate::theme::{Theme, Tone};
 use crate::tips::Tip;
-use notsyncing_core::content::FD_BASE;
+use notsyncing_core::content::{FD_BASE, Loot};
 use notsyncing_core::event::Denial;
 use notsyncing_core::{
     Action, Class, Dir, Errno, Event, Game, Kind, PLAYER_PID, Pos, Region, Replay, RunState,
     Syscall, Tile, path, rng,
 };
 use ratatui::layout::{Position, Rect};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const LOG_CAPACITY: usize = 300;
 const HIT_MS: u32 = 160;
@@ -54,7 +54,12 @@ pub enum Screen {
 pub enum Overlay {
     Help,
     Sheet,
+    /// Abandon the run and go back to the title?
     ConfirmQuit,
+    /// Abandon the run and leave the program?
+    ConfirmExit,
+    /// The menu Escape opens during a run.
+    Pause,
 }
 
 /// The bottom panel shown in the compact layout.
@@ -125,6 +130,30 @@ pub(crate) enum SettingsItem {
     ResetTips,
     Back,
 }
+
+/// The rows of the pause menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PauseItem {
+    Resume,
+    Help,
+    Status,
+    Theme,
+    Walk,
+    Tips,
+    Abandon,
+    Exit,
+}
+
+pub(crate) const PAUSE_ITEMS: [PauseItem; 8] = [
+    PauseItem::Resume,
+    PauseItem::Help,
+    PauseItem::Status,
+    PauseItem::Theme,
+    PauseItem::Walk,
+    PauseItem::Tips,
+    PauseItem::Abandon,
+    PauseItem::Exit,
+];
 
 pub(crate) const SETTINGS_ITEMS: [SettingsItem; 5] = [
     SettingsItem::Theme,
@@ -204,6 +233,13 @@ pub struct App {
     /// Remaining cells of a tap-to-walk route, next step last.
     travel: Vec<Pos>,
     travel_ms: u32,
+    /// True while auto-explore is choosing the routes.
+    exploring: bool,
+    /// Edges of the known map that auto-explore has already walked to on
+    /// this floor, so that it never goes back for a corner it cannot see into.
+    explore_done: BTreeSet<Pos>,
+    /// Hostiles auto-explore has already stopped for.
+    explore_noticed: BTreeSet<u32>,
     pub(crate) map_view: Option<MapView>,
     /// Tappable regions recorded by the last draw, and what each does.
     pub(crate) hits: Vec<(Rect, Input)>,
@@ -229,6 +265,7 @@ pub struct App {
     pub(crate) codex_tab: usize,
     pub(crate) codex_row: usize,
     pub(crate) settings_row: usize,
+    pub(crate) pause_row: usize,
     pub(crate) history_scroll: usize,
 
     screen_ms: u32,
@@ -272,6 +309,9 @@ impl App {
             floaters: Vec::new(),
             travel: Vec::new(),
             travel_ms: 0,
+            exploring: false,
+            explore_done: BTreeSet::new(),
+            explore_noticed: BTreeSet::new(),
             map_view: None,
             hits: Vec::new(),
             theme: profile.theme.theme(),
@@ -290,6 +330,7 @@ impl App {
             codex_tab: 0,
             codex_row: 0,
             settings_row: 0,
+            pause_row: 0,
             history_scroll: 0,
             screen_ms: 0,
             log_tick: 0,
@@ -336,15 +377,17 @@ impl App {
                 .viewer
                 .as_ref()
                 .is_some_and(|v| !v.paused && v.index < v.replay.actions.len());
-        !self.effects.is_empty()
-            || !self.floaters.is_empty()
-            || !self.travel.is_empty()
-            || replaying
+        !self.effects.is_empty() || !self.floaters.is_empty() || self.is_travelling() || replaying
     }
 
-    /// True while a tap-to-walk route is still being followed.
+    /// True while a tap-to-walk route is still being followed, or
+    /// auto-explore is under way.
     pub fn is_travelling(&self) -> bool {
-        !self.travel.is_empty()
+        !self.travel.is_empty() || self.exploring
+    }
+
+    pub fn is_exploring(&self) -> bool {
+        self.exploring
     }
 
     /// The profile as JSON, if it has changed since this was last called.
@@ -361,8 +404,17 @@ impl App {
     /// Starts playing back a recording. Fails if it is not valid, was made
     /// by another version, or no longer plays back to its recorded ending.
     pub fn load_replay(&mut self, json: &str) -> Result<(), String> {
-        let replay: Replay =
-            serde_json::from_str(json).map_err(|e| format!("not a recording: {e}"))?;
+        // The parser quotes what it could not read, and a recording comes
+        // from somebody else: keep control characters out of the message.
+        let replay: Replay = serde_json::from_str(json).map_err(|e| {
+            let why: String = e
+                .to_string()
+                .chars()
+                .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+                .take(200)
+                .collect();
+            format!("not a recording: {why}")
+        })?;
         replay.verify().map_err(|e| e.to_string())?;
         self.game = replay.start();
         self.viewer = Some(Viewer {
@@ -457,12 +509,25 @@ impl App {
             Input::TapCell { x, y } => self.hit_at(x, y).unwrap_or(input),
             other => other,
         };
+        // Running only means something on the map. Anywhere else, a move
+        // key with Shift held is still a move key.
+        let walking =
+            self.screen == Screen::Play && self.overlay.is_none() && self.mode == Mode::Normal;
+        let input = match input {
+            Input::Run(dir) if !walking => Input::Move(dir),
+            other => other,
+        };
         if let Some(overlay) = self.overlay.take() {
-            if overlay == Overlay::ConfirmQuit && matches!(input, Input::Confirm | Input::Quit) {
-                self.viewer = None;
-                self.set_screen(Screen::Title);
+            match overlay {
+                Overlay::Pause => self.pause_input(input),
+                Overlay::ConfirmQuit if matches!(input, Input::Confirm | Input::Quit) => {
+                    self.viewer = None;
+                    self.set_screen(Screen::Title);
+                }
+                Overlay::ConfirmExit if input == Input::Confirm => self.quit = true,
+                // Any other input just dismisses the overlay.
+                _ => {}
             }
-            // Any other input just dismisses the overlay.
             return;
         }
         match self.screen {
@@ -619,8 +684,52 @@ impl App {
         }
     }
 
+    /// The pause menu: the run waits underneath until it is closed.
+    fn pause_input(&mut self, input: Input) {
+        self.overlay = Some(Overlay::Pause);
+        let item = PAUSE_ITEMS[self.pause_row];
+        match input {
+            Input::Move(dir @ (Dir::N | Dir::S)) => {
+                self.pause_row = Self::step_cursor(self.pause_row, PAUSE_ITEMS.len(), dir);
+            }
+            Input::Pick(i) if usize::from(i) < PAUSE_ITEMS.len() => {
+                self.pause_row = usize::from(i);
+                self.pause_activate();
+            }
+            Input::Confirm => self.pause_activate(),
+            // Left and right change a setting, and do nothing to the rest.
+            Input::Move(Dir::E | Dir::W)
+                if matches!(item, PauseItem::Theme | PauseItem::Walk | PauseItem::Tips) =>
+            {
+                self.pause_activate();
+            }
+            Input::Help => self.overlay = Some(Overlay::Help),
+            Input::Quit => self.overlay = Some(Overlay::ConfirmQuit),
+            // Escape, or a tap anywhere off the menu, goes back to the run.
+            Input::Cancel | Input::TapCell { .. } | Input::MapCell { .. } => self.overlay = None,
+            _ => {}
+        }
+    }
+
+    fn pause_activate(&mut self) {
+        match PAUSE_ITEMS[self.pause_row] {
+            PauseItem::Resume => self.overlay = None,
+            PauseItem::Help => self.overlay = Some(Overlay::Help),
+            PauseItem::Status => self.overlay = Some(Overlay::Sheet),
+            PauseItem::Theme => self.setting_change(SettingsItem::Theme),
+            PauseItem::Walk => self.setting_change(SettingsItem::Walk),
+            PauseItem::Tips => self.setting_change(SettingsItem::Tips),
+            PauseItem::Abandon => self.overlay = Some(Overlay::ConfirmQuit),
+            PauseItem::Exit => self.overlay = Some(Overlay::ConfirmExit),
+        }
+    }
+
     fn settings_change(&mut self) {
-        match SETTINGS_ITEMS[self.settings_row] {
+        self.setting_change(SETTINGS_ITEMS[self.settings_row]);
+    }
+
+    fn setting_change(&mut self, item: SettingsItem) {
+        match item {
             SettingsItem::Theme => {
                 self.profile.theme = self.profile.theme.next();
                 self.theme = self.profile.theme.theme();
@@ -648,14 +757,17 @@ impl App {
     fn play_input(&mut self, input: Input) {
         match input {
             Input::Move(dir) => {
-                self.travel.clear();
+                self.stop_travel();
                 self.act(Action::Move(dir));
             }
             Input::Wait => {
-                self.travel.clear();
+                self.stop_travel();
                 self.act(Action::Wait);
             }
+            Input::Run(dir) => self.run(dir),
+            Input::Explore => self.explore(),
             Input::Descend => {
+                self.stop_travel();
                 self.act(Action::Descend);
             }
             Input::Confirm => {
@@ -665,7 +777,13 @@ impl App {
             }
             Input::Sys(sys) => self.begin(Aim::Sys(sys)),
             Input::Fd(slot) => self.begin(Aim::Fd(slot)),
-            Input::Cancel => self.travel.clear(),
+            Input::StopWalk => self.stop_travel(),
+            // Escape stops a walk; with nothing to stop, it opens the menu.
+            Input::Cancel if self.is_travelling() => self.stop_travel(),
+            Input::Cancel => {
+                self.pause_row = 0;
+                self.overlay = Some(Overlay::Pause);
+            }
             Input::Quit => self.overlay = Some(Overlay::ConfirmQuit),
             Input::Help => self.overlay = Some(Overlay::Help),
             Input::Sheet => self.overlay = Some(Overlay::Sheet),
@@ -688,7 +806,7 @@ impl App {
     /// Makes a call or uses an item, opening the cursor first if it needs
     /// a target.
     fn begin(&mut self, aim: Aim) {
-        self.travel.clear();
+        self.stop_travel();
         let needs_target = self.aim_range(aim) > 0;
         if !needs_target {
             self.act(match aim {
@@ -792,7 +910,7 @@ impl App {
 
     fn tap_cell(&mut self, target: Pos) {
         let me = self.game.player_pos();
-        self.travel.clear();
+        self.stop_travel();
 
         if target == me {
             // Tapping yourself: take the exit if you are on it, else wait.
@@ -889,13 +1007,18 @@ impl App {
             self.replay_tick(dt_ms);
             return;
         }
-        if self.screen != Screen::Play || self.overlay.is_some() || self.travel.is_empty() {
+        if self.screen != Screen::Play || self.overlay.is_some() || !self.is_travelling() {
             self.travel_ms = 0;
             return;
         }
         let step = self.walk_ms();
         self.travel_ms = self.travel_ms.saturating_add(dt_ms);
-        while self.travel_ms >= step && !self.travel.is_empty() {
+        while self.travel_ms >= step {
+            // Auto-explore picks its next stretch as each one ends.
+            if self.travel.is_empty() && !(self.exploring && self.plan_explore()) {
+                self.stop_travel();
+                break;
+            }
             self.travel_ms -= step;
             self.travel_step();
         }
@@ -923,21 +1046,221 @@ impl App {
         }
     }
 
+    fn stop_travel(&mut self) {
+        self.travel.clear();
+        self.exploring = false;
+    }
+
     fn travel_step(&mut self) {
         let Some(next) = self.travel.pop() else {
             return;
         };
         let me = self.game.player_pos();
         let Some(dir) = me.dir_to(next) else {
-            self.travel.clear();
+            self.stop_travel();
             return;
         };
+        let rss = self.game.player().rss;
+        let killer = self.game.oom_killer().is_some();
         self.act(Action::Move(dir));
         // Stop if the step did not land (the ground went, or something moved
         // into the way), if the run ended, or if a threat has appeared.
-        if self.game.player_pos() != next || self.game.is_over() || self.in_danger() {
-            self.travel.clear();
+        let landed = self.game.player_pos() == next;
+        let alarm = if self.exploring {
+            let why = self.explore_alarm();
+            if let Some(why) = &why
+                && !self.game.hostile_awake_visible()
+                && !self.hunted()
+            {
+                // Nothing else will have said why the walk stopped.
+                self.push_log(Tone::Info, format!("explore: {why}, asleep"));
+            }
+            why.is_some()
+                || self.game.player().rss < rss
+                || (!killer && self.game.oom_killer().is_some())
+        } else {
+            self.in_danger()
+        };
+        if !landed || self.game.is_over() || alarm {
+            self.stop_travel();
         }
+    }
+
+    /// Runs in a straight line: as far as the ground goes, up to the first
+    /// thing worth stopping for.
+    fn run(&mut self, dir: Dir) {
+        self.stop_travel();
+        let g = &self.game;
+        let mut route = Vec::new();
+        let mut at = g.player_pos();
+        for _ in 0..g.map.w().max(g.map.h()) {
+            let next = at.step(dir);
+            let open = g.map.passable(next)
+                && g.map.tiles[next] != Tile::Plt
+                && g.entity_at(next).is_none_or(|e| !g.map.is_visible(e.pos));
+            if !open {
+                break;
+            }
+            route.push(next);
+            at = next;
+            if g.pickup_at(next).is_some() || next == g.map.exit {
+                break;
+            }
+        }
+        if route.is_empty() || self.in_danger() {
+            // Nowhere to run, or no time to: this is an ordinary step.
+            self.act(Action::Move(dir));
+            return;
+        }
+        route.reverse();
+        self.travel = route;
+        self.travel_ms = self.walk_ms();
+    }
+
+    /// Starts auto-explore: walk to the nearest loot or edge of the known
+    /// map, again and again, until there is something to decide.
+    fn explore(&mut self) {
+        self.stop_travel();
+        if let Some(why) = self.explore_alarm() {
+            // Pressing the key again with only sleepers in view goes on.
+            if self.game.hostile_awake_visible() || self.hunted() {
+                // Said once, however often the key is pressed.
+                let text = format!("explore: not with {why}");
+                if self.log.back().is_none_or(|l| l.text != text) {
+                    self.push_log(Tone::Warn, text);
+                }
+                return;
+            }
+        }
+        if self.plan_explore() {
+            self.exploring = true;
+            self.travel_ms = self.walk_ms();
+        }
+    }
+
+    fn hunted(&self) -> bool {
+        self.game.oom_killer().is_some() && self.game.oom_target().is_some_and(|t| t.is_player())
+    }
+
+    /// Why auto-explore should stop here, if it should: the OOM killer is
+    /// after you, a hostile is awake in view, or one has just come into view.
+    /// Sleepers are reported once each.
+    fn explore_alarm(&mut self) -> Option<String> {
+        if self.hunted() {
+            return Some("the OOM killer after you".to_string());
+        }
+        let g = &self.game;
+        // An awake one is the better reason to give than a new sleeper.
+        let mut why: Option<(bool, String)> = None;
+        for e in g
+            .entities
+            .iter()
+            .filter(|e| e.is_hostile() && g.map.is_visible(e.pos))
+        {
+            let new = self.explore_noticed.insert(e.pid);
+            if (e.awake || new) && why.as_ref().is_none_or(|(awake, _)| e.awake && !awake) {
+                why = Some((
+                    e.awake,
+                    format!("{}[{}] in view", e.kind.proto().comm, e.pid),
+                ));
+            }
+        }
+        why.map(|(_, text)| text)
+    }
+
+    /// Chooses auto-explore's next stretch. False, with a line in the log,
+    /// when there is nowhere left to go.
+    fn plan_explore(&mut self) -> bool {
+        let me = self.game.player_pos();
+        // Standing on an edge of the known map and still not seeing past it
+        // means there is nothing there to see.
+        self.explore_done.insert(me);
+        let g = &self.game;
+        let map = &g.map;
+        // Your own forks are not in the way: stepping into one swaps places.
+        let taken: BTreeSet<Pos> = g
+            .entities
+            .iter()
+            .filter(|e| !e.is_friend() && map.is_visible(e.pos))
+            .map(|e| e.pos)
+            .collect();
+        // Only over ground that is known, around whatever else is standing
+        // on it, and not through jump slots, which lead somewhere else
+        // entirely.
+        let walk = |p: Pos| {
+            p == me
+                || (map.is_seen(p)
+                    && map.passable(p)
+                    && map.tiles[p] != Tile::Plt
+                    && !taken.contains(&p))
+        };
+        let slot_free = g.fds.iter().any(Option::is_none);
+        let reach = path::flow_map(map.w(), map.h(), &[me], walk);
+        let wanted = |p: Pos| {
+            // Only what walking on to it would actually pick up: otherwise it
+            // would stay a goal for ever.
+            let loot = g.pickup_at(p).is_some_and(|k| match k.loot {
+                Loot::Fd(_) => slot_free,
+                Loot::Pages(_) => g.class.uses_pages(),
+                Loot::ManPage(_) | Loot::Perk(_) => true,
+            });
+            let edge = !self.explore_done.contains(&p)
+                && Dir::ALL[..4]
+                    .iter()
+                    .any(|d| map.tiles.get(p.step(*d)).is_some() && !map.is_seen(p.step(*d)));
+            loot || edge
+        };
+        let target = map
+            .tiles
+            .positions()
+            .filter(|p| *p != me && reach[*p] != path::UNREACHABLE && wanted(*p))
+            .min_by_key(|p| (reach[*p], p.y, p.x));
+        let (target, note) = match target {
+            Some(p) => (p, None),
+            None if me == map.exit => {
+                self.push_log(
+                    Tone::Info,
+                    "explore: nothing left here. > takes the exit".to_string(),
+                );
+                return false;
+            }
+            None if map.is_seen(map.exit) && reach[map.exit] != path::UNREACHABLE => (
+                map.exit,
+                Some("explore: nothing left here, heading for the exit"),
+            ),
+            None => {
+                // Would there be somewhere to go if nobody were standing in
+                // the way? Then that, and not missing ground, is the reason.
+                let open = |p: Pos| {
+                    p == me || (map.is_seen(p) && map.passable(p) && map.tiles[p] != Tile::Plt)
+                };
+                let past = path::flow_map(map.w(), map.h(), &[me], open);
+                let blocked = map.tiles.positions().any(|p| {
+                    p != me
+                        && reach[p] == path::UNREACHABLE
+                        && past[p] != path::UNREACHABLE
+                        && (wanted(p) || p == map.exit)
+                });
+                let text = if map.gate_shut() {
+                    "explore: nothing left here. The gate opens when its guardian dies"
+                } else if blocked {
+                    "explore: something is standing in the only way on"
+                } else {
+                    "explore: nowhere left to go from here. Map a way across with m"
+                };
+                self.push_log(Tone::Info, text.to_string());
+                return false;
+            }
+        };
+        let Some(mut route) = path::path(map.w(), map.h(), me, target, walk) else {
+            return false;
+        };
+        route.reverse();
+        self.travel = route;
+        if let Some(note) = note {
+            self.push_log(Tone::Info, note.to_string());
+        }
+        true
     }
 
     // ---- running the game --------------------------------------------------
@@ -990,7 +1313,7 @@ impl App {
     fn discover(&mut self) {
         let new = self.profile.discover_kinds(&self.game);
         if self.viewer.is_none() {
-            for kind in &new {
+            for kind in new.iter().filter(|k| **k != Kind::Child) {
                 let man = kind.proto().man;
                 let first = man.split_inclusive(". ").next().unwrap_or(man).trim_end();
                 self.push_log(Tone::Tip, format!("new: {}. {first}", kind.name()));
@@ -1002,6 +1325,8 @@ impl App {
     }
 
     fn reset_run_view(&mut self) {
+        self.explore_done.clear();
+        self.explore_noticed.clear();
         self.log.clear();
         self.effects.clear();
         self.floaters.clear();
@@ -1015,7 +1340,7 @@ impl App {
         self.screen_ms = 0;
         self.overlay = None;
         self.mode = Mode::Normal;
-        self.travel.clear();
+        self.stop_travel();
     }
 
     /// Performs a player action. Returns whether it took any game time; a
@@ -1039,6 +1364,10 @@ impl App {
                 self.push_log(level.into(), text);
             }
             if let Event::Descended { region, .. } = event {
+                // A route belongs to the floor it was planned on.
+                self.stop_travel();
+                self.explore_done.clear();
+                self.explore_noticed.clear();
                 self.push_log(Tone::Kernel, region.intro().to_string());
             }
             if live {
@@ -1088,6 +1417,7 @@ impl App {
             Event::Teleported { to: pos, .. }
             | Event::Forked { pos, .. }
             | Event::Mapped { pos, .. }
+            | Event::MappedAlso { pos }
             | Event::OomInvoked { pos, .. }
             | Event::Traced { pos, .. }
             | Event::Split { pos, .. }
@@ -1286,6 +1616,7 @@ impl App {
         };
         let ending = match g.state {
             RunState::Won => "escaped".to_string(),
+            RunState::Dead { .. } if g.panicked() => "kernel panic".to_string(),
             RunState::Dead { by } => format!("killed by {}", by.name()),
             RunState::Playing => "still running".to_string(),
         };

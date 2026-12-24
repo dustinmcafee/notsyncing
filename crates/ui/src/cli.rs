@@ -38,6 +38,12 @@ pub fn parse_seed(s: &str) -> Option<u64> {
     }
 }
 
+/// The largest window or screenshot that can be asked for, in pixels a side.
+pub const MAX_SIZE: u32 = 8192;
+
+/// The largest text frame that can be asked for, in cells a side.
+pub const MAX_DUMP: u16 = 1000;
+
 /// Parses `WxH` into two positive numbers.
 pub fn parse_size<T: std::str::FromStr + PartialOrd + Default>(s: &str) -> Option<(T, T)> {
     let (w, h) = s.split_once(['x', 'X'])?;
@@ -64,11 +70,21 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Parsed, Stri
             "--keys" => args.keys = value("--keys")?,
             "--dump" => {
                 let v = value("--dump")?;
-                args.dump = Some(parse_size(&v).ok_or(format!("invalid size: {v} (want WxH)"))?);
+                let size: (u16, u16) =
+                    parse_size(&v).ok_or(format!("invalid size: {v} (want WxH)"))?;
+                if size.0 > MAX_DUMP || size.1 > MAX_DUMP {
+                    return Err(format!("invalid size: {v} (at most {MAX_DUMP}x{MAX_DUMP})"));
+                }
+                args.dump = Some(size);
             }
             "--size" => {
                 let v = value("--size")?;
-                args.size = Some(parse_size(&v).ok_or(format!("invalid size: {v} (want WxH)"))?);
+                let size: (u32, u32) =
+                    parse_size(&v).ok_or(format!("invalid size: {v} (want WxH)"))?;
+                if size.0 > MAX_SIZE || size.1 > MAX_SIZE {
+                    return Err(format!("invalid size: {v} (at most {MAX_SIZE}x{MAX_SIZE})"));
+                }
+                args.size = Some(size);
             }
             "--screenshot" => args.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             other => return Err(format!("unknown option: {other}")),
@@ -203,6 +219,12 @@ mod tests {
         assert!(parse(&["--seed"]).is_err());
         assert!(parse(&["--seed", "x"]).is_err());
         assert!(parse(&["--dump", "big"]).is_err());
+        // Sizes that could not be allocated are refused, not attempted.
+        assert!(parse(&["--dump", "1001x10"]).is_err());
+        assert!(parse(&["--dump", "1000x1000"]).is_ok());
+        assert!(parse(&["--size", "8193x100"]).is_err());
+        assert!(parse(&["--size", "100x999999"]).is_err());
+        assert!(parse(&["--size", "8192x8192"]).is_ok());
         assert!(parse(&["--frobnicate"]).is_err());
     }
 }

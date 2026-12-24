@@ -6,8 +6,8 @@ use crate::{
 use notsyncing_core::bot::Bot;
 use notsyncing_core::content::{CPU_MAX, FD_SLOTS};
 use notsyncing_core::{
-    Action, Class, Dir, Ending, Entity, FdItem, Kind, Loot, Perk, Pickup, Pos, Region, Replay,
-    RunState, Syscall, Tile, path,
+    Action, Class, Dir, Ending, Entity, FdItem, Game, Kind, Loot, Perk, Pickup, Pos, Region,
+    Replay, Rules, RunState, Syscall, Tile, path,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -377,7 +377,11 @@ fn compact_layout_switches_panels() {
     let text = frame(&mut app, 45, 30);
     assert_eq!(text.matches('@').count(), 1, "{text}");
     assert!(text.contains(" dmesg  top  sys "), "{text}");
-    assert!(text.contains(" sh 48/48M P50% C12"), "{text}");
+    let pressure = app.game().pressure() / 10;
+    assert!(
+        text.contains(&format!(" sh 48/48M P{pressure}% C12")),
+        "{text}"
+    );
     assert!(text.contains("Find the exit"), "{text}");
     assert!(!text.contains("PID COMM"), "{text}");
 
@@ -1439,4 +1443,641 @@ fn each_kind_of_process_is_introduced_once_ever() {
         .push(Entity::spawn(9001, Kind::Spinlock, spot, u64::MAX / 2));
     again.input(Input::Wait);
     assert_eq!(intro(&again), 0);
+}
+
+/// A run with nothing in it and no memory pressure, to walk about in.
+fn empty_floor(seed: u64) -> App {
+    empty_floor_as(seed, Class::Sh)
+}
+
+fn empty_floor_as(seed: u64, class: Class) -> App {
+    let mut app = playing(seed);
+    app.game = Game::with_rules(
+        seed,
+        class,
+        Rules {
+            pressure: false,
+            populate: false,
+        },
+    );
+    app
+}
+
+fn settle(app: &mut App) {
+    for _ in 0..4000 {
+        if !app.is_travelling() {
+            return;
+        }
+        app.tick(50);
+    }
+    panic!("still walking");
+}
+
+#[test]
+fn explore_uncovers_the_floor_and_then_finds_the_exit() {
+    let mut app = empty_floor(4);
+    let exit = app.game().map.exit;
+    for _ in 0..40 {
+        app.input(Input::Explore);
+        assert!(app.is_exploring() || app.game().player_pos() == exit);
+        settle(&mut app);
+        if app.game().player_pos() == exit {
+            break;
+        }
+    }
+    let g = app.game();
+    assert_eq!(g.player_pos(), exit, "it ends on the exit");
+    // Everything that can be walked to has been seen.
+    let me = g.player_pos();
+    let reach = path::flow_map(g.map.w(), g.map.h(), &[me], |p| g.map.passable(p));
+    let unseen = g
+        .map
+        .tiles
+        .positions()
+        .filter(|p| reach[*p] != path::UNREACHABLE && !g.map.is_seen(*p))
+        .count();
+    assert_eq!(unseen, 0);
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.text.starts_with("explore: nothing left here, heading"))
+    );
+    assert!(!app.is_exploring());
+
+    // On the exit with nothing left, it says what to press instead.
+    let ticks = app.game().tick;
+    app.input(Input::Explore);
+    assert!(!app.is_travelling());
+    assert_eq!(app.game().tick, ticks);
+    assert!(app.log.back().unwrap().text.contains("> takes the exit"));
+}
+
+#[test]
+fn explore_picks_up_loot_but_leaves_what_it_cannot_carry() {
+    let mut app = empty_floor(4);
+    let g = app.game();
+    let me = g.player_pos();
+    let near: Vec<Pos> = g
+        .map
+        .tiles
+        .positions()
+        .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) == 2)
+        .collect();
+    let (pages, fd) = (near[0], near[1]);
+    app.game.pickups.push(Pickup {
+        pos: pages,
+        loot: Loot::Pages(3),
+    });
+    app.game.pickups.push(Pickup {
+        pos: fd,
+        loot: Loot::Fd(FdItem::DevNull),
+    });
+    app.game.fds = [Some(FdItem::DevZero); FD_SLOTS];
+    app.input(Input::Explore);
+    for _ in 0..12 {
+        app.tick(50);
+    }
+    app.input(Input::Cancel);
+    assert!(!app.is_travelling(), "any key stops it");
+    assert!(
+        app.game().pickup_at(pages).is_none(),
+        "the pages were taken first"
+    );
+    assert!(
+        app.game().pickup_at(fd).is_some(),
+        "no slot, so it is not a goal"
+    );
+}
+
+#[test]
+fn explore_stops_for_trouble_and_will_not_start_in_it() {
+    let mut app = empty_floor(4);
+    app.input(Input::Explore);
+    app.tick(50);
+    assert!(app.is_exploring());
+
+    // A sleeper comes into view: it stops, once, and says why.
+    let g = app.game();
+    let me = g.player_pos();
+    let spot = g
+        .map
+        .tiles
+        .positions()
+        .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) >= 4)
+        .max_by_key(|p| p.cheb(me))
+        .unwrap();
+    // It is given no turn of its own, so it stays exactly as it is put.
+    let mut foe = Entity::spawn(9001, Kind::Spinlock, spot, u64::MAX / 2);
+    foe.awake = false;
+    app.game.entities.push(foe);
+    app.tick(50);
+    assert!(!app.is_exploring());
+    assert_eq!(
+        app.log.back().unwrap().text,
+        "explore: spinlock[9001] in view, asleep"
+    );
+
+    // Pressing again with only a known sleeper about carries on.
+    app.input(Input::Explore);
+    assert!(app.is_exploring());
+    app.tick(50);
+    assert!(app.is_exploring());
+
+    // Awake, it is a reason not to walk off at all.
+    app.input(Input::Cancel);
+    app.game
+        .entities
+        .iter_mut()
+        .find(|e| e.pid == 9001)
+        .unwrap()
+        .awake = true;
+    let (ticks, lines) = (app.game().tick, app.log.len());
+    app.input(Input::Explore);
+    app.input(Input::Explore);
+    assert!(!app.is_travelling());
+    assert_eq!(app.game().tick, ticks);
+    assert_eq!(
+        app.log.len(),
+        lines + 1,
+        "said once, however often it is pressed"
+    );
+    assert_eq!(
+        app.log.back().unwrap().text,
+        "explore: not with spinlock[9001] in view"
+    );
+}
+
+#[test]
+fn explore_starts_afresh_on_the_next_floor() {
+    let mut app = empty_floor(4);
+    // Reaching the exit and going down starts the next floor afresh.
+    for _ in 0..40 {
+        app.input(Input::Explore);
+        settle(&mut app);
+        if app.game().on_exit() {
+            break;
+        }
+    }
+    assert!(app.game().on_exit());
+    app.input(Input::Descend);
+    assert_eq!(app.game().depth, 2);
+    app.input(Input::Explore);
+    assert!(app.is_exploring(), "a new floor has everything left to see");
+}
+
+#[test]
+fn running_goes_straight_until_the_ground_ends() {
+    let mut app = empty_floor(4);
+    let g = app.game();
+    let me = g.player_pos();
+    // The direction with the longest straight stretch of floor.
+    let stretch = |d: Dir| {
+        let mut at = me;
+        let mut n = 0;
+        while g.map.passable(at.step(d)) && at.step(d) != g.map.exit {
+            at = at.step(d);
+            n += 1;
+        }
+        n
+    };
+    let dir = Dir::ALL.into_iter().max_by_key(|d| stretch(*d)).unwrap();
+    let n = stretch(dir);
+    assert!(n >= 3, "seed needs some room to run in");
+    let mut end = me;
+    for _ in 0..n {
+        end = end.step(dir);
+    }
+    app.input(Input::Run(dir));
+    assert!(app.is_travelling());
+    settle(&mut app);
+    assert_eq!(app.game().player_pos(), end);
+    assert_eq!(app.game().tick, n as u32);
+
+    // Against a wall it is an ordinary bump, and costs nothing.
+    let ticks = app.game().tick;
+    let wall = Dir::ALL
+        .into_iter()
+        .find(|d| !app.game().map.passable(end.step(*d)))
+        .expect("a wall beside where the run ended");
+    app.input(Input::Run(wall));
+    assert!(!app.is_travelling());
+    assert_eq!(app.game().tick, ticks);
+    assert_eq!(app.game().player_pos(), end);
+}
+
+#[test]
+fn running_takes_one_step_with_a_hostile_in_view() {
+    let mut app = empty_floor(4);
+    let g = app.game();
+    let me = g.player_pos();
+    let dir = Dir::ALL
+        .into_iter()
+        .find(|d| g.map.passable(me.step(*d)) && g.map.passable(me.step(*d).step(*d)))
+        .unwrap();
+    let spot = g
+        .map
+        .tiles
+        .positions()
+        .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) >= 4)
+        .max_by_key(|p| p.cheb(me))
+        .unwrap();
+    app.game
+        .entities
+        .push(Entity::spawn(9001, Kind::Spinlock, spot, u64::MAX / 2));
+    app.input(Input::Run(dir));
+    assert!(!app.is_travelling());
+    assert_eq!(app.game().player_pos(), me.step(dir));
+}
+
+#[test]
+fn shift_runs_and_s_explores() {
+    assert_eq!(Input::from_char('K'), Some(Input::Run(Dir::N)));
+    assert_eq!(Input::from_char('N'), Some(Input::Run(Dir::SE)));
+    assert_eq!(Input::from_char('s'), Some(Input::Explore));
+    let mut app = empty_floor(4);
+    assert!(frame(&mut app, 100, 30).contains("s explore"));
+    app.input(Input::Help);
+    let help = frame(&mut app, 100, 30);
+    assert!(
+        help.contains("s explores until something turns up"),
+        "{help}"
+    );
+}
+
+#[test]
+fn escape_opens_a_menu_and_the_run_waits_under_it() {
+    let mut app = playing(1);
+    let tick = app.game().tick;
+    app.input(Input::Cancel);
+    assert_eq!(app.overlay(), Some(Overlay::Pause));
+    for (w, h) in [(100, 30), (45, 30)] {
+        let text = frame(&mut app, w, h);
+        for needle in [
+            "paused",
+            "> resume",
+            "keys",
+            "status",
+            "theme",
+            "walk speed",
+            "tips",
+            "abandon run",
+            "quit",
+        ] {
+            assert!(
+                text.contains(needle),
+                "{needle} missing at {w}x{h}:\n{text}"
+            );
+        }
+    }
+
+    // Keys that would act on the run do nothing while it is up.
+    for input in [
+        Input::Wait,
+        Input::Sys(Syscall::Fork),
+        Input::Explore,
+        Input::Other,
+    ] {
+        app.input(input);
+        assert_eq!(app.overlay(), Some(Overlay::Pause), "{input:?}");
+    }
+    app.tick(500);
+    assert_eq!(app.game().tick, tick);
+
+    // The cursor moves and wraps; Escape resumes.
+    app.input(Input::Move(Dir::N));
+    assert!(frame(&mut app, 100, 30).contains("> quit"));
+    app.input(Input::Move(Dir::S));
+    assert!(frame(&mut app, 100, 30).contains("> resume"));
+    app.input(Input::Cancel);
+    assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+    assert_eq!(app.game().tick, tick);
+
+    // Enter on the first row resumes too.
+    app.input(Input::Cancel);
+    app.input(Input::Confirm);
+    assert_eq!(app.overlay(), None);
+}
+
+#[test]
+fn the_pause_menu_reaches_help_status_and_settings() {
+    let mut app = playing(1);
+    let pick = |app: &mut App, row: usize| {
+        app.input(Input::Cancel);
+        assert_eq!(app.overlay(), Some(Overlay::Pause));
+        for _ in 0..row {
+            app.input(Input::Move(Dir::S));
+        }
+        app.input(Input::Confirm);
+    };
+    pick(&mut app, 1);
+    assert_eq!(app.overlay(), Some(Overlay::Help));
+    app.input(Input::Other);
+    pick(&mut app, 2);
+    assert_eq!(app.overlay(), Some(Overlay::Sheet));
+    app.input(Input::Other);
+    assert_eq!(app.overlay(), None);
+
+    // Settings change in place, are shown, and are saved.
+    app.take_save();
+    let theme = app.profile().theme;
+    pick(&mut app, 3);
+    assert_eq!(app.overlay(), Some(Overlay::Pause), "the menu stays up");
+    assert_ne!(app.profile().theme, theme);
+    assert!(frame(&mut app, 100, 30).contains(app.profile().theme.name()));
+    assert!(app.take_save().is_some());
+    // Left and right change a setting too, and do nothing on other rows.
+    let theme = app.profile().theme;
+    app.input(Input::Move(Dir::E));
+    assert_ne!(app.profile().theme, theme);
+    let walk = app.profile().walk_ms;
+    app.input(Input::Move(Dir::S));
+    app.input(Input::Move(Dir::W));
+    assert_ne!(app.profile().walk_ms, walk);
+    let tips = app.profile().tips_on;
+    app.input(Input::Move(Dir::S));
+    app.input(Input::Confirm);
+    assert_eq!(app.profile().tips_on, !tips);
+    app.input(Input::Move(Dir::S));
+    app.input(Input::Move(Dir::E));
+    assert_eq!(
+        app.overlay(),
+        Some(Overlay::Pause),
+        "right on a plain row does nothing"
+    );
+    app.input(Input::Cancel);
+    assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+}
+
+#[test]
+fn the_pause_menu_can_abandon_the_run_or_quit_and_asks_first() {
+    let mut app = playing(1);
+    app.input(Input::Cancel);
+    for _ in 0..6 {
+        app.input(Input::Move(Dir::S));
+    }
+    app.input(Input::Confirm);
+    assert_eq!(app.overlay(), Some(Overlay::ConfirmQuit));
+    assert!(frame(&mut app, 80, 24).contains("Abandon this run?"));
+    app.input(Input::Cancel);
+    assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+
+    app.input(Input::Cancel);
+    for _ in 0..7 {
+        app.input(Input::Move(Dir::S));
+    }
+    app.input(Input::Confirm);
+    assert_eq!(app.overlay(), Some(Overlay::ConfirmExit));
+    assert!(frame(&mut app, 80, 24).contains("Abandon this run and quit?"));
+    app.input(Input::Other);
+    assert!(!app.should_quit(), "anything but Enter keeps playing");
+    assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+
+    app.input(Input::Cancel);
+    app.input(Input::Move(Dir::N));
+    app.input(Input::Confirm);
+    app.input(Input::Confirm);
+    assert!(app.should_quit());
+    assert_eq!(app.profile().runs, 0, "an abandoned run is not recorded");
+}
+
+#[test]
+fn the_pause_menu_rows_are_tappable_and_a_tap_elsewhere_resumes() {
+    for (w, h) in [(100, 30), (45, 30)] {
+        let mut app = playing(1);
+        app.input(Input::Cancel);
+        frame(&mut app, w, h);
+        // Only the menu can be tapped while it is up.
+        assert!(app.hits.iter().all(|(_, i)| matches!(i, Input::Pick(_))));
+        assert_eq!(app.hits.len(), 8);
+        tap_on(&mut app, Input::Pick(2));
+        assert_eq!(app.overlay(), Some(Overlay::Sheet));
+        app.input(Input::Other);
+
+        app.input(Input::Cancel);
+        frame(&mut app, w, h);
+        app.input(Input::TapCell { x: 0, y: 0 });
+        assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+    }
+}
+
+#[test]
+fn escape_stops_a_walk_before_it_opens_the_menu() {
+    let mut app = empty_floor(4);
+    app.input(Input::Explore);
+    app.tick(50);
+    assert!(app.is_exploring());
+    app.input(Input::Cancel);
+    assert!(!app.is_travelling());
+    assert_eq!(app.overlay(), None);
+    app.input(Input::Cancel);
+    assert_eq!(app.overlay(), Some(Overlay::Pause));
+}
+
+#[test]
+fn the_hud_counts_down_to_the_oom_killer() {
+    let mut app = quiet(1);
+    // Raise the kernel's share until the killer is in sight but not here.
+    for _ in 0..400 {
+        if app.game().ticks_to_oom().is_some() || app.game().oom_killer().is_some() {
+            break;
+        }
+        app.input(Input::Wait);
+    }
+    let eta = app
+        .game()
+        .ticks_to_oom()
+        .expect("a forecast before it arrives");
+    let (text, hunting, you) = app.oom_note().unwrap();
+    assert_eq!(text, format!("oom> you ~{eta}t"));
+    assert!(!hunting && you);
+    for (w, h) in [(100, 30), (45, 30)] {
+        assert!(
+            frame(&mut app, w, h).contains(&format!("~{eta}t")),
+            "{w}x{h}"
+        );
+    }
+    // And when it is here, it says so instead.
+    for _ in 0..=eta {
+        app.input(Input::Wait);
+    }
+    assert!(app.oom_note().unwrap().0.starts_with("K hunting you"));
+}
+
+#[test]
+fn explore_ends_for_a_class_that_cannot_pick_up_what_is_lying_about() {
+    // A kernel thread walks over free pages without taking them. They must
+    // not be somewhere to go, or it would walk to them for ever.
+    let mut app = empty_floor_as(4, Class::Kthread);
+    let g = app.game();
+    let me = g.player_pos();
+    let piles: Vec<Pos> = g
+        .map
+        .tiles
+        .positions()
+        .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) == 2)
+        .take(2)
+        .collect();
+    assert_eq!(piles.len(), 2);
+    for &pos in &piles {
+        app.game.pickups.push(Pickup {
+            pos,
+            loot: Loot::Pages(3),
+        });
+    }
+    let exit = app.game().map.exit;
+    let mut presses = 0;
+    while app.game().player_pos() != exit {
+        presses += 1;
+        assert!(presses <= 40, "still wandering after {presses} presses");
+        app.input(Input::Explore);
+        settle(&mut app);
+    }
+    assert_eq!(
+        app.game().pickups.len(),
+        2,
+        "and they are still lying there"
+    );
+    let heading = app
+        .log
+        .iter()
+        .filter(|l| l.text.starts_with("explore: nothing left here, heading"))
+        .count();
+    assert_eq!(heading, 1, "it sets off for the exit once");
+}
+
+#[test]
+fn explore_says_what_a_shut_gate_is_waiting_for() {
+    let mut app = empty_floor(4);
+    let exit = app.game().map.exit;
+    app.game.map.tiles[exit] = Tile::Gate;
+    assert!(app.game().map.gate_shut());
+    for _ in 0..40 {
+        app.input(Input::Explore);
+        if !app.is_exploring() {
+            break;
+        }
+        settle(&mut app);
+    }
+    assert!(!app.is_exploring());
+    assert_eq!(
+        app.log.back().unwrap().text,
+        "explore: nothing left here. The gate opens when its guardian dies"
+    );
+}
+
+#[test]
+fn a_walk_does_not_carry_over_to_the_next_floor() {
+    for input in [Input::Confirm, Input::Descend] {
+        let mut app = empty_floor(4);
+        app.input(Input::Explore);
+        app.tick(50);
+        assert!(app.is_exploring());
+        // The route crosses the exit, and the player takes it.
+        let (pid, exit) = (app.game().player, app.game().map.exit);
+        app.game
+            .entities
+            .iter_mut()
+            .find(|e| e.pid == pid)
+            .unwrap()
+            .pos = exit;
+        app.input(input);
+        assert_eq!(app.game().depth, 2, "{input:?}");
+        assert!(!app.is_travelling(), "{input:?}");
+        let here = app.game().player_pos();
+        app.tick(1000);
+        assert_eq!(app.game().player_pos(), here, "{input:?}");
+    }
+}
+
+#[test]
+fn a_recording_cannot_put_control_characters_in_its_error() {
+    let mut app = new_app(1);
+    let bad =
+        r#"{"version":2,"seed":1,"class":"\u001b]0;gotcha\u0007\u001b[2J","actions":[],"hash":0}"#;
+    let why = app.load_replay(bad).unwrap_err();
+    assert!(why.starts_with("not a recording: "), "{why}");
+    assert!(why.contains("gotcha"), "the cause is still named: {why}");
+    assert!(!why.chars().any(char::is_control), "{why:?}");
+    assert!(why.chars().count() <= 220);
+}
+
+#[test]
+fn shift_with_a_move_key_runs_on_the_map_and_moves_everywhere_else() {
+    assert_eq!(Input::Move(Dir::N).with_shift(true), Input::Run(Dir::N));
+    assert_eq!(Input::Move(Dir::N).with_shift(false), Input::Move(Dir::N));
+    assert_eq!(Input::Confirm.with_shift(true), Input::Confirm);
+
+    // In a menu it is still the key that moves the cursor.
+    let mut app = new_app(1);
+    let before = frame(&mut app, 80, 24);
+    app.input(Input::Run(Dir::S));
+    assert_ne!(frame(&mut app, 80, 24), before, "the selection moved");
+    // In the pause menu too, and while aiming.
+    let mut app = playing(1);
+    app.input(Input::Cancel);
+    app.input(Input::Run(Dir::S));
+    assert!(frame(&mut app, 100, 30).contains("> keys"));
+    assert_eq!(app.game().tick, 0);
+}
+
+#[test]
+fn explore_walks_past_your_own_forks() {
+    // Where the first step goes with nobody about. A walk takes its first
+    // step on the very next tick, however short.
+    let mut app = empty_floor(4);
+    let start = app.game().player_pos();
+    app.input(Input::Explore);
+    app.tick(1);
+    let first = app.game().player_pos();
+    assert_eq!(first.cheb(start), 1);
+
+    // With a fork standing on that very cell it goes the same way: the
+    // step swaps places with it.
+    let mut app = empty_floor(4);
+    app.game
+        .entities
+        .push(Entity::spawn(9001, Kind::Child, first, u64::MAX / 2));
+    app.input(Input::Explore);
+    assert!(app.is_exploring());
+    app.tick(1);
+    assert_eq!(app.game().player_pos(), first);
+    assert!(app.is_exploring(), "a fork is no reason to stop");
+    assert!(!app.log.iter().any(|l| l.text.starts_with("explore:")));
+}
+
+#[test]
+fn explore_says_when_somebody_is_standing_in_the_only_way_on() {
+    let mut app = empty_floor(4);
+    // Wall the player in with sleepers on every open neighbour.
+    let me = app.game().player_pos();
+    let around: Vec<Pos> = Dir::ALL
+        .into_iter()
+        .map(|d| me.step(d))
+        .filter(|p| app.game().map.passable(*p))
+        .collect();
+    assert!(!around.is_empty());
+    for (i, pos) in around.into_iter().enumerate() {
+        let mut foe = Entity::spawn(9001 + i as u32, Kind::Spinlock, pos, u64::MAX / 2);
+        foe.awake = false;
+        app.game.entities.push(foe);
+    }
+    app.input(Input::Explore);
+    assert!(!app.is_travelling());
+    assert_eq!(
+        app.log.back().unwrap().text,
+        "explore: something is standing in the only way on"
+    );
+}
+
+#[test]
+fn the_stop_button_stops_a_walk_and_never_opens_the_menu() {
+    let mut app = empty_floor(4);
+    app.input(Input::Explore);
+    app.tick(50);
+    assert!(app.is_exploring());
+    app.input(Input::StopWalk);
+    assert!(!app.is_travelling());
+    // A second tap, arriving after the walk has already ended, does nothing.
+    app.input(Input::StopWalk);
+    assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
 }

@@ -6,7 +6,7 @@
 //! It knows where the exit is, which a person does not; otherwise it has no
 //! information the screen would not show.
 
-use crate::content::{FdItem, Kind, Loot, Syscall};
+use crate::content::{self, FdItem, Kind, Loot, Syscall};
 use crate::entity::Entity;
 use crate::game::{Action, Game};
 use crate::grid::{Dir, Pos};
@@ -68,7 +68,14 @@ impl Bot {
 
         // The OOM killer is coming for us: stop being the biggest process.
         let hunted = g.oom_killer().is_some() && g.oom_target().is_some_and(|t| t.is_player());
-        if hunted {
+        // It is slow: walk away from it, and only pay to shake it off once it
+        // is nearly here.
+        // And with the exit nearer than it is, there is nothing to pay for.
+        let killer = g.oom_killer().map(|k| k.pos);
+        let close = killer.is_some_and(|k| k.cheb(me) <= 3);
+        let nearly_out = !g.map.gate_shut()
+            && killer.is_some_and(|k| g.map.exit.cheb(me) < k.cheb(g.map.exit).min(9));
+        if hunted && close && !nearly_out {
             if let Some(slot) = fd(FdItem::Swapfile)
                 && g.check_fd(slot, None).is_ok()
             {
@@ -86,14 +93,19 @@ impl Bot {
         if hurt {
             if let Some(slot) = fd(FdItem::DevZero)
                 && g.check_fd(slot, None).is_ok()
-                && !hunted
+                && killer.is_none()
             {
                 return Action::UseFd(slot, None);
             }
-            if can(Syscall::Wait, None) {
+            // Getting bigger is how the OOM killer chooses: not while it is here.
+            if can(Syscall::Wait, None) && killer.is_none() {
                 return Action::Sys(Syscall::Wait, None);
             }
-            if p.rss * 100 < p.rss_max * 25 && can(Syscall::Exec, None) && !hunted {
+            // A fresh image is a full one: not while memory is nearly gone.
+            let room = g.pressure() + (p.rss_max - p.rss) * 1000 / content::FLOOR_RAM
+                < content::PRESSURE_CRITICAL;
+            if p.rss * 100 < p.rss_max * 25 && can(Syscall::Exec, None) && killer.is_none() && room
+            {
                 return Action::Sys(Syscall::Exec, None);
             }
         }
@@ -209,11 +221,13 @@ impl Bot {
         if g.on_exit() {
             return Action::Descend;
         }
-        self.travel(g, hunted, hurt)
+        // Once memory is critical the only thing left to do here is leave.
+        let leaving = hunted || g.pressure() >= content::PRESSURE_CRITICAL;
+        self.travel(g, leaving, hurt)
     }
 
     /// Where to walk, and how to get past what is in the way.
-    fn travel(&self, g: &Game, hunted: bool, hurt: bool) -> Action {
+    fn travel(&self, g: &Game, leaving: bool, hurt: bool) -> Action {
         let me = g.player_pos();
         let (w, h) = (g.map.w(), g.map.h());
         // What cannot be killed cannot be walked through either.
@@ -248,7 +262,7 @@ impl Bot {
             && !g.map.gate_shut()
         {
             goals = vec![s.pos];
-        } else if !hunted {
+        } else if !leaving {
             // Loot we have seen: always for things that last, and free pages
             // when hurt.
             let wanted: Vec<Pos> = g
@@ -331,7 +345,8 @@ impl Bot {
             } else {
                 &dig
             };
-            if let Some(next) = path::downhill(route, me, |c| g.entity_at(c).is_none()) {
+            let free = path::downhill(route, me, |c| g.entity_at(c).is_none());
+            if let Some(next) = free.or_else(|| path::downhill(route, me, |_| true)) {
                 if g.map.passable(next) {
                     return Action::Move(me.dir_to(next).expect("adjacent"));
                 }

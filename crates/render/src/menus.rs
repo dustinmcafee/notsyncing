@@ -754,6 +754,12 @@ impl Renderer {
         let g = app.game();
         let comm = g.class.comm();
         let (title, colour, cause, detail) = match g.state {
+            RunState::Dead { .. } if g.panicked() => (
+                "Kernel panic - not syncing",
+                pal.bad,
+                "Out of memory and no killable processes".to_string(),
+                "Nothing could be taken, so the whole machine went down.".to_string(),
+            ),
             RunState::Dead {
                 by: Kind::OomKiller,
             } => (
@@ -838,11 +844,16 @@ impl Renderer {
         match app.overlay() {
             Some(Overlay::Help) => self.draw_help(),
             Some(Overlay::Sheet) => self.draw_sheet(app),
-            Some(Overlay::ConfirmQuit) => {
+            Some(Overlay::Pause) => self.draw_pause(app),
+            Some(overlay @ (Overlay::ConfirmQuit | Overlay::ConfirmExit)) => {
                 let pal = self.pal;
                 let inner = self.modal(self.px(420.0), self.px(150.0), "exit", pal.warn);
                 self.c.text(
-                    "Abandon this run?",
+                    if overlay == Overlay::ConfirmExit {
+                        "Abandon this run and quit?"
+                    } else {
+                        "Abandon this run?"
+                    },
                     inner.x,
                     inner.y,
                     self.font(15.0),
@@ -863,6 +874,33 @@ impl Renderer {
         }
     }
 
+    /// The menu Escape opens during a run.
+    fn draw_pause(&mut self, app: &App) {
+        let pal = self.pal;
+        let rows = app.pause_rows();
+        let row_h = self.px(40.0);
+        let h = rows.len() as f32 * row_h + self.px(112.0);
+        // Nothing under the menu can be clicked while it is up, and a click
+        // anywhere off it goes back to the run.
+        self.hits.clear();
+        let full = self.c.area();
+        self.hit(full, Input::Cancel);
+        let inner = self.modal(self.px(440.0), h, "paused", pal.accent);
+        self.menu(
+            Area::new(inner.x, inner.y, inner.w, rows.len() as f32 * row_h),
+            &rows,
+            self.px(170.0),
+        );
+        self.c.text(
+            "Enter choose   Esc resume",
+            inner.x,
+            inner.bottom() - self.font(12.0) * 1.3,
+            self.font(12.0),
+            pal.dim,
+            false,
+        );
+    }
+
     fn draw_help(&mut self) {
         let pal = self.pal;
         let inner = self.modal(self.px(640.0), self.px(520.0), "man notsyncing", pal.accent);
@@ -870,12 +908,17 @@ impl Renderer {
         let line = (size * 1.65).round();
         let keys = [
             ("move", "h j k l y u b n, arrows, Home End PgUp PgDn"),
+            ("run", "shift with a move key runs that way"),
+            (
+                "explore",
+                "s walks to what you have not seen, and stops for trouble",
+            ),
             ("wait", ". or space"),
             ("exit", "> or Enter while standing on the exit"),
             ("click", "walk to a cell, hit what is next to you"),
             ("calls", "the letter on each key in the syscalls panel"),
             ("files", "3 4 5 use a file descriptor"),
-            ("other", "c status   Tab panel or target   q quit"),
+            ("other", "Esc menu   c status   Tab panel or target"),
         ];
         let mut y = inner.y;
         for (k, v) in keys {

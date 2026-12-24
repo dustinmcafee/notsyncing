@@ -40,6 +40,7 @@ impl Renderer {
                 app,
                 Area::new(bottom.x + pad, bottom.y, bottom.w - pad, bottom.h - pad),
             );
+            self.draw_action(app, map_a);
         } else {
             // Tall screens: status on top, map in the middle, one tabbed
             // panel at the bottom.
@@ -54,8 +55,52 @@ impl Renderer {
                 app,
                 Area::new(pad, panel_a.y, full.w - 2.0 * pad, panel_a.h - pad),
             );
+            self.draw_action(app, map_a);
         }
         self.draw_banner(app);
+    }
+
+    /// The one button on the map: whatever the obvious next thing is. It
+    /// explores, stops exploring, or takes the exit you are standing on, so
+    /// that a mouse or a thumb never has to walk a cave cell by cell.
+    fn draw_action(&mut self, app: &App, map_a: Area) {
+        if app.screen() != Screen::Play || app.aim().is_some() || app.game().is_over() {
+            return;
+        }
+        let pal = self.pal;
+        let (key, label, colour, input) = if app.is_exploring() {
+            ("esc", "stop", pal.warn, Input::StopWalk)
+        } else if app.game().on_exit() {
+            (">", "descend", pal.good, Input::Descend)
+        } else {
+            ("s", "explore", pal.accent, Input::Explore)
+        };
+        let size = self.font(14.0);
+        let cap = self.px(24.0);
+        let pad = self.px(10.0);
+        let cap_w = cap.max(self.c.fonts.width(key, (cap * 0.62).round()) + cap * 0.5);
+        let w = pad + cap_w + self.px(8.0) + self.c.fonts.width(label, size) + pad * 1.4;
+        let h = self.px(40.0);
+        let a = Area::new(
+            map_a.right() - w - self.px(14.0),
+            map_a.bottom() - h - self.px(14.0),
+            w,
+            h,
+        );
+        self.c.round_rect(a, h / 2.0, pal.panel);
+        self.c.round_rect(a, h / 2.0, colour.a(0.12));
+        self.c
+            .round_rect_stroke(a.inset(0.5), h / 2.0, self.px(1.2), colour.a(0.75));
+        self.keycap(a.x + pad, a.y + (h - cap) / 2.0, cap, key, true);
+        self.c.text_mid(
+            label,
+            a.x + pad + cap_w + self.px(8.0) + self.c.fonts.width(label, size) / 2.0,
+            a.cy(),
+            size,
+            pal.fg,
+            true,
+        );
+        self.hit(a, input);
     }
 
     // ---- the map ---------------------------------------------------------------
@@ -1184,6 +1229,22 @@ impl Renderer {
             Align::Right,
         );
         self.hit(help, Input::Help);
+        // And to the menu, for a mouse or a thumb. Only in a run: elsewhere
+        // Escape leaves the screen.
+        if app.screen() != Screen::Play {
+            return;
+        }
+        let menu = Area::new(help.x - self.px(84.0), help.y, self.px(74.0), self.px(20.0));
+        self.c.text_at(
+            "esc menu",
+            menu.right(),
+            menu.y,
+            self.font(11.0),
+            pal.dim,
+            true,
+            Align::Right,
+        );
+        self.hit(menu, Input::Cancel);
     }
 
     /// On tall screens the log, the process list and the syscalls share one

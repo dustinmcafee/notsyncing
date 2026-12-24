@@ -237,9 +237,9 @@ static OOM_KILLER: Proto = proto!(
     'K',
     1,
     (0, 0),
-    -2,
+    8,
     99,
-    "Arrives when memory runs out and kills whichever process holds the most. Walls do not stop it. Nothing does."
+    "Arrives when memory runs out and kills whichever process holds the most. It is slow, and walls do not stop it. Nothing does. Outpace it to the exit, or stop being the biggest."
 );
 
 impl Kind {

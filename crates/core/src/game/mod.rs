@@ -112,7 +112,14 @@ pub struct Game {
     /// Memory held by the kernel itself, in quarter-megabytes. Grows every
     /// tick; shrinks when kswapd reclaims a cell.
     kmem_q: i32,
-    kmem_floor_q: i32,
+    /// Cells kswapd may still reclaim on this floor. Each one frees a
+    /// quarter-megabyte; when none are left it stops.
+    reclaim_left: i32,
+    /// Ticks spent on this floor. The kernel leaks faster the longer you stay.
+    pub floor_ticks: u32,
+    /// Ticks spent with memory exhausted and nothing the OOM killer may
+    /// take. The machine panics when this runs out.
+    panic_ticks: u32,
     pressure_stage: u8,
 
     /// Syscalls the player can make, in the order they were learned.
@@ -209,12 +216,18 @@ impl Game {
             timer_vruntime: TICK,
             cpu: CPU_MAX,
             kmem_q: 0,
-            kmem_floor_q: 0,
+            reclaim_left: 0,
+            floor_ticks: 0,
+            panic_ticks: 0,
             pressure_stage: 0,
             learned: spec.kit.to_vec(),
             man_order,
             perk_order,
-            fds: [None; FD_SLOTS],
+            fds: {
+                let mut fds = [None; FD_SLOTS];
+                fds[0] = class.start_fd();
+                fds
+            },
             perks: Vec::new(),
             boost: 0,
             slow: 0,
@@ -280,6 +293,28 @@ impl Game {
         self.entities
             .iter()
             .any(|e| e.is_hostile() && self.map.is_visible(e.pos))
+    }
+
+    /// True if the run ended with the whole machine going down: memory ran
+    /// out and there was nothing left that the OOM killer could take.
+    pub fn panicked(&self) -> bool {
+        self.class.oom_immune()
+            && self.state
+                == RunState::Dead {
+                    by: Kind::OomKiller,
+                }
+    }
+
+    /// Ticks left before the machine panics, while that clock is running.
+    pub fn panic_in(&self) -> Option<u32> {
+        (self.panic_ticks > 0).then(|| content::PANIC_GRACE.saturating_sub(self.panic_ticks))
+    }
+
+    /// True if a hostile that has noticed the player is in view.
+    pub fn hostile_awake_visible(&self) -> bool {
+        self.entities
+            .iter()
+            .any(|e| e.is_hostile() && e.awake && self.map.is_visible(e.pos))
     }
 
     /// The player's living forks.
@@ -756,7 +791,9 @@ impl Game {
         h.u64(u64::from(self.tick));
         h.u64(self.timer_vruntime);
         h.u64(u64::from(self.next_pid));
-        for v in [self.cpu, self.kmem_q, self.kmem_floor_q, self.swapped] {
+        h.u64(u64::from(self.floor_ticks));
+        h.u64(u64::from(self.panic_ticks));
+        for v in [self.cpu, self.kmem_q, self.reclaim_left, self.swapped] {
             h.i64(i64::from(v));
         }
         for v in [

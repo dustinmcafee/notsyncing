@@ -392,6 +392,14 @@ impl App {
         let g = &self.game;
         let comm = g.class.comm();
         let (title, colour, mut lines) = match g.state {
+            RunState::Dead { .. } if g.panicked() => (
+                " Kernel panic - not syncing ",
+                t.bad,
+                vec![
+                    Line::styled(" Out of memory and no killable processes", t.fg(t.bad)),
+                    Line::styled(" nothing could be taken, so the machine went", t.dim()),
+                ],
+            ),
             RunState::Dead {
                 by: Kind::OomKiller,
             } => (
@@ -497,12 +505,14 @@ impl App {
         };
         let lines = vec![
             row("MOVE", "h j k l y u b n, arrows, Home End PgUp"),
+            row("RUN", "shift with a move key runs that way"),
+            row("SEEK", "s explores until something turns up"),
             row("WAIT", ". or space"),
             row("EXIT", "> or Enter while standing on >"),
             row("TAP", "walk to a cell, or hit what is next"),
             row("CALLS", "the letter beside each call in sys"),
             row("FILES", "3 4 5 use a file descriptor"),
-            row("OTHER", "c status, Tab panel, q quit"),
+            row("OTHER", "Esc menu, c status, Tab panel"),
             Line::raw(""),
             Line::raw(" RES is health, strength and OOM score."),
             Line::raw(" The more you hold, the harder you hit."),
@@ -613,13 +623,41 @@ impl App {
         );
     }
 
-    pub(super) fn render_confirm_quit(&mut self, area: Rect, buf: &mut Buffer) {
+    /// The menu Escape opens during a run.
+    pub(super) fn render_pause(&mut self, area: Rect, buf: &mut Buffer) {
+        let t = self.theme;
+        let rows = self.pause_rows();
+        let mut lines = vec![Line::raw("")];
+        for row in &rows {
+            lines.push(Line::from(vec![
+                Span::styled(if row.selected { " > " } else { "   " }, t.key()),
+                Span::styled(
+                    format!("{:<13}", row.label),
+                    if row.selected { t.selected() } else { t.base() },
+                ),
+                Span::styled(format!(" {}", row.detail), t.fg(t.teal)),
+            ]));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Enter choose  Esc resume", t.dim()));
+        // Nothing under the menu can be tapped while it is up.
+        self.hits.clear();
+        let inner = self.popup(area, buf, " paused ", t.accent, lines, 38);
+        for i in 0..rows.len() as u16 {
+            let y = inner.y + 1 + i;
+            if y < inner.bottom() {
+                self.hit(Rect::new(inner.x, y, inner.width, 1), Input::Pick(i));
+            }
+        }
+    }
+
+    pub(super) fn render_confirm(&mut self, area: Rect, buf: &mut Buffer, question: &str) {
         let t = self.theme;
         let mut buttons = Vec::new();
         buttons.extend(button(&t, "Enter", "yes"));
         buttons.extend(button(&t, "Esc", "keep playing"));
         let lines = vec![
-            Line::raw(" Abandon this run?"),
+            Line::raw(format!(" {question}")),
             Line::raw(""),
             Line::from(buttons),
         ];

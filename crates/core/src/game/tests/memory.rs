@@ -71,7 +71,7 @@ fn kswapd_reclaims_least_recently_seen_cells_first() {
 
     set_pressure(&mut g, 700);
     let rate = reclaim_rate(g.pressure());
-    assert_eq!(rate, 3);
+    assert_eq!(rate, 2);
     let pressure_before = g.pressure();
     let ev = g.step(Action::Wait);
     let Some(Event::Reclaimed { cells }) = find(&ev, |e| matches!(e, Event::Reclaimed { .. }))
@@ -125,24 +125,21 @@ fn reclaimed_ground_takes_its_loot_with_it() {
     let piles = g.pickups.len();
     set_pressure(&mut g, 700);
     g.step(Action::Wait);
-    assert_eq!(g.pickups.len(), piles - 3);
+    assert_eq!(g.pickups.len(), piles - reclaim_rate(700));
     check_invariants(&g);
 }
 
 #[test]
-fn reclaim_relief_runs_out() {
+fn reclaiming_a_cell_gives_a_quarter_megabyte_back() {
     let mut g = lonely_game(3);
     walk_until_reclaimable(&mut g, 40);
     set_pressure(&mut g, 700);
-    // Pretend the floor's credit is already spent.
-    g.kmem_floor_q = g.kmem_q;
-    let before = g.mem_used();
-    let ev = g.step(Action::Wait);
-    assert!(
-        any(&ev, |e| matches!(e, Event::Reclaimed { .. })),
-        "cells still go"
-    );
-    assert!(g.mem_used() >= before, "but they give nothing back");
+    let (kmem, left) = (g.kmem_q, g.reclaim_left);
+    let leak = g.leak_rate();
+    g.step(Action::Wait);
+    let taken = reclaim_rate(700) as i32;
+    assert_eq!(g.reclaim_left, left - taken);
+    assert_eq!(g.kmem_q, kmem + leak - taken);
 }
 
 #[test]
@@ -435,4 +432,215 @@ fn an_oom_killer_with_nobody_left_to_kill_leaves() {
     // And it is not called back while there is still nobody to take.
     let ev = wait(&mut g, 10);
     assert!(!any(&ev, |e| matches!(e, Event::OomInvoked { .. })));
+}
+
+#[test]
+fn the_kernel_leaks_faster_the_longer_a_floor_runs() {
+    let mut g = lonely_game(3);
+    let base = Region::Heap.kernel_leak_rate();
+    let ramp = Region::Heap.kernel_leak_ramp();
+    assert!(ramp > 0);
+    assert_eq!((g.floor_ticks, g.leak_rate()), (0, base));
+    wait(&mut g, ramp as usize - 1);
+    assert_eq!(g.leak_rate(), base);
+    wait(&mut g, 1);
+    assert_eq!((g.floor_ticks, g.leak_rate()), (ramp, base + 1));
+    wait(&mut g, 2 * ramp as usize);
+    assert_eq!(g.leak_rate(), base + 3);
+
+    // So staying is never free: the same stretch of time costs more memory
+    // late than early.
+    let mut g = lonely_game(3);
+    let m0 = g.mem_used();
+    wait(&mut g, 30);
+    let first = g.mem_used() - m0;
+    wait(&mut g, 2 * ramp as usize - 30);
+    let m1 = g.mem_used();
+    wait(&mut g, 30);
+    assert!(
+        g.mem_used() - m1 >= first * 2 - 1,
+        "{} vs {first}",
+        g.mem_used() - m1
+    );
+
+    // A new floor starts the clock again.
+    let mut g = lonely_game(3);
+    wait(&mut g, ramp as usize + 5);
+    assert!(g.leak_rate() > base);
+    let (pid, exit) = (g.player, g.map.exit);
+    g.entity_mut(pid).unwrap().pos = exit;
+    let ev = g.step(Action::Descend);
+    assert!(
+        any(&ev, |e| matches!(e, Event::Descended { depth: 2, .. })),
+        "{ev:?}"
+    );
+    assert!(g.floor_ticks <= 1, "only the tick it took to arrive");
+    assert_eq!(g.leak_rate(), g.region.kernel_leak_rate());
+
+    // Where a guardian is the clock, the leak stays as it is.
+    for region in [Region::Gate, Region::Ring] {
+        assert_eq!(region.kernel_leak_ramp(), 0);
+    }
+    for region in Region::ALL {
+        assert!(region.reclaim_credit_mb() > 0);
+    }
+}
+
+#[test]
+fn kswapd_stops_once_it_has_freed_all_it_can() {
+    let mut g = lonely_game(3);
+    walk_until_reclaimable(&mut g, 60);
+    set_pressure(&mut g, 700);
+    assert_eq!(g.reclaim_left, Region::Heap.reclaim_credit_mb() * 4);
+    // Leave it only a little to give: an odd number, so the last tick takes
+    // fewer cells than it would like.
+    g.reclaim_left = 5;
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(g.step(Action::Wait));
+    }
+    assert_eq!(g.stats.reclaimed, 5);
+    assert_eq!(g.reclaim_left, 0);
+    let spent = events.iter().filter(|e| **e == Event::ReclaimSpent).count();
+    assert_eq!(spent, 1, "said once: {events:?}");
+
+    // From here the map is left alone, however high pressure climbs.
+    set_pressure(&mut g, 880);
+    g.reclaim_left = 0;
+    let later = wait(&mut g, 5);
+    assert_eq!(g.stats.reclaimed, 5);
+    assert!(!any(&later, |e| matches!(
+        e,
+        Event::Reclaimed { .. } | Event::ReclaimSpent
+    )));
+
+    // The next floor has its own.
+    let (pid, exit) = (g.player, g.map.exit);
+    g.entity_mut(pid).unwrap().pos = exit;
+    g.step(Action::Descend);
+    assert_eq!(g.reclaim_left, g.region.reclaim_credit_mb() * 4);
+}
+
+#[test]
+fn the_oom_killer_is_slow_enough_to_outpace() {
+    // Slower than every class, so that being picked is a chase and not a
+    // sentence.
+    let killer = Kind::OomKiller.proto().nice;
+    for class in Class::ALL {
+        assert!(killer > class.spec().nice + 2, "{class:?}");
+    }
+
+    let mut g = lonely_game(5);
+    set_pressure(&mut g, OOM_ON + 80);
+    g.step(Action::Wait);
+    assert!(g.oom_killer().is_some());
+    // It starts at least ten cells off, so it is still on its way for a good
+    // while. Count how often it moves in that time.
+    let mut moves = 0;
+    let mut turns = 0;
+    while turns < 14 {
+        assert!(!g.is_over(), "caught after only {turns} turns");
+        set_pressure(&mut g, OOM_ON + 80);
+        let ev = g.step(Action::Wait);
+        turns += 1;
+        moves += ev
+            .iter()
+            .filter(|e| matches!(e, Event::Moved { pid, .. } if *pid == OOM_KILLER_PID))
+            .count();
+    }
+    // Roughly one step for every two of the player's: never more than two
+    // in three, and it never stops.
+    assert!((5..=9).contains(&moves), "{moves} moves in {turns} turns");
+}
+
+#[test]
+fn with_memory_gone_and_nobody_to_kill_the_machine_panics() {
+    let mut g = Game::with_rules(5, Class::Kthread, PRESSURE_ONLY);
+    assert!(g.oom_target().is_none());
+    assert_eq!(g.panic_in(), None);
+    set_pressure(&mut g, 1000);
+    let ev = g.step(Action::Wait);
+    assert!(
+        any(&ev, |e| *e
+            == Event::PanicSoon {
+                left: PANIC_GRACE - 1
+            }),
+        "{ev:?}"
+    );
+    assert_eq!(g.panic_in(), Some(PANIC_GRACE - 1));
+    assert!(g.oom_killer().is_none(), "it has nobody to come for");
+
+    // Getting pressure down, or leaving, calls it off.
+    set_pressure(&mut g, 700);
+    g.step(Action::Wait);
+    assert_eq!(g.panic_in(), None);
+
+    // Otherwise it counts down, warning as it goes, and then that is that.
+    let mut warnings = Vec::new();
+    let mut last = Vec::new();
+    for _ in 0..PANIC_GRACE {
+        set_pressure(&mut g, 1000);
+        last = g.step(Action::Wait);
+        warnings.extend(last.iter().filter_map(|e| match e {
+            Event::PanicSoon { left } => Some(*left),
+            _ => None,
+        }));
+        if g.is_over() {
+            break;
+        }
+    }
+    assert!(g.is_over() && g.panicked());
+    assert_eq!(
+        g.state,
+        RunState::Dead {
+            by: Kind::OomKiller
+        }
+    );
+    assert!(any(&last, |e| *e == Event::Panic));
+    assert_eq!(warnings.first(), Some(&(PANIC_GRACE - 1)));
+    assert!(
+        warnings.contains(&10) && warnings.contains(&5),
+        "{warnings:?}"
+    );
+    assert!(warnings.windows(2).all(|w| w[0] > w[1]));
+
+    // A process the OOM killer will take never sees this: it is hunted
+    // instead, and its death is not a panic.
+    let mut g = lonely_game(5);
+    set_pressure(&mut g, 1000);
+    let ev = wait(&mut g, 3);
+    assert!(!any(&ev, |e| matches!(e, Event::PanicSoon { .. })));
+    assert_eq!(g.panic_in(), None);
+    assert!(!g.panicked());
+}
+
+#[test]
+fn the_forecast_says_when_the_oom_killer_will_come() {
+    // Standing still, nothing is out of view to reclaim and nobody dies, so
+    // the forecast is exact.
+    let mut g = lonely_game(3);
+    assert_eq!(g.ticks_to_oom(), None, "too far off to say at the start");
+    set_pressure(&mut g, 800);
+    let eta = g.ticks_to_oom().expect("within sight now");
+    assert!(eta > 5 && eta <= OOM_FORECAST, "{eta}");
+    let ev = wait(&mut g, eta as usize - 1);
+    assert!(!any(&ev, |e| matches!(e, Event::OomInvoked { .. })));
+    assert_eq!(g.ticks_to_oom(), Some(1));
+    let ev = wait(&mut g, 1);
+    assert!(
+        any(&ev, |e| matches!(e, Event::OomInvoked { .. })),
+        "{ev:?}"
+    );
+    // Once it is here there is nothing left to forecast.
+    assert_eq!(g.ticks_to_oom(), None);
+
+    // Shedding memory pushes it back.
+    let mut g = lonely_game(3);
+    set_pressure(&mut g, 800);
+    let before = g.ticks_to_oom().unwrap();
+    g.step(sys(Syscall::Madvise));
+    assert!(g.ticks_to_oom().is_none_or(|t| t > before));
+
+    // With the rule off there is never anything to say.
+    assert_eq!(bare_game(3).ticks_to_oom(), None);
 }

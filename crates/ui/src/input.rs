@@ -10,6 +10,13 @@ pub enum Input {
     /// Move the player, the targeting cursor, or a menu selection.
     Move(Dir),
     Wait,
+    /// Keep moving this way until something is in the way or in view.
+    Run(Dir),
+    /// Walk to the nearest unexplored ground or loot, and keep going until
+    /// there is something to look at.
+    Explore,
+    /// Stop walking, and nothing else: unlike `Cancel` it never opens a menu.
+    StopWalk,
     /// Take the exit.
     Descend,
     /// Enter, or the primary button on a touch screen.
@@ -52,6 +59,15 @@ pub enum Input {
 }
 
 impl Input {
+    /// What this becomes with Shift held: a move is a run. The move letters
+    /// arrive already capitalised; this is for arrows and the like.
+    pub fn with_shift(self, shift: bool) -> Input {
+        match self {
+            Input::Move(dir) if shift => Input::Run(dir),
+            other => other,
+        }
+    }
+
     /// The standard binding for a printable key. Frontends handle
     /// non-printable keys (arrows, Enter, Escape, Tab) themselves.
     pub fn from_char(c: char) -> Option<Input> {
@@ -64,6 +80,15 @@ impl Input {
             'u' => Input::Move(Dir::NE),
             'b' => Input::Move(Dir::SW),
             'n' => Input::Move(Dir::SE),
+            'K' => Input::Run(Dir::N),
+            'J' => Input::Run(Dir::S),
+            'H' => Input::Run(Dir::W),
+            'L' => Input::Run(Dir::E),
+            'Y' => Input::Run(Dir::NW),
+            'U' => Input::Run(Dir::NE),
+            'B' => Input::Run(Dir::SW),
+            'N' => Input::Run(Dir::SE),
+            's' => Input::Explore,
             '.' | ' ' => Input::Wait,
             '>' => Input::Descend,
             '?' => Input::Help,

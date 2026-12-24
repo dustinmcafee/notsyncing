@@ -56,7 +56,9 @@ impl Tip {
 
     pub fn text(self) -> &'static str {
         match self {
-            Tip::Start => "Walk into things to hit them. Find > to go deeper. ? lists the keys.",
+            Tip::Start => {
+                "Walk into things to hit them. Find > to go deeper: s explores for you. ? lists the keys."
+            }
             Tip::Hostile => "It has seen you. top, on the right, lists every process in view.",
             Tip::Hurt => "RES is your health. Walk over + to map free pages back in.",
             Tip::Pages => {
@@ -69,7 +71,7 @@ impl Tip {
                 "The shaded cells are reclaimed. Press m to map one back, or find another way."
             }
             Tip::Critical => {
-                "At 90% the OOM killer K comes for whoever holds the most memory. The mark in top shows who."
+                "At 90% the OOM killer K comes for whoever holds the most memory. It is slow and nothing stops it: shed memory, or get to the exit first."
             }
             Tip::OomYou => {
                 "It is coming for YOU. Press d to shed memory until something else is bigger, or leave the floor."

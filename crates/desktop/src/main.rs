@@ -89,6 +89,8 @@ struct Shell {
     last: Instant,
     next_frame: Instant,
     cursor: (f32, f32),
+    /// Whether Shift is held, which turns a move into a run.
+    shift: bool,
     error: Option<String>,
 }
 
@@ -193,8 +195,11 @@ impl ApplicationHandler for Shell {
                         window.set_fullscreen(next);
                     }
                 } else if let Some(input) = key_input(&event.logical_key) {
-                    self.app.input(input);
+                    self.app.input(input.with_shift(self.shift));
                 }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift = modifiers.state().shift_key();
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
@@ -279,7 +284,7 @@ fn main() -> ExitCode {
     } else {
         args.data_dir.clone().or_else(storage::default_dir)
     };
-    let storage = Storage::new(dir);
+    let mut storage = Storage::new(dir);
     let mut app = App::new(AppConfig {
         seed: args
             .seed
@@ -293,9 +298,9 @@ fn main() -> ExitCode {
         profile: storage.load_profile(),
     });
     if let Some(path) = &args.replay {
-        let json = match std::fs::read_to_string(path) {
+        let json = match storage::read_recording(path) {
             Ok(json) => json,
-            Err(e) => return fail(format!("{}: {e}", path.display())),
+            Err(e) => return fail(e),
         };
         if let Err(e) = app.load_replay(&json) {
             return fail(format!("{}: {e}", path.display()));
@@ -322,6 +327,7 @@ fn main() -> ExitCode {
         last: Instant::now(),
         next_frame: Instant::now(),
         cursor: (0.0, 0.0),
+        shift: false,
         error: None,
     };
     let result = event_loop.run_app(&mut shell);

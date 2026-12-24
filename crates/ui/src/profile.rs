@@ -114,6 +114,12 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Whether `json` is a profile at all. A file that is not must not be
+    /// silently replaced by a fresh one.
+    pub fn parses(json: &str) -> bool {
+        serde_json::from_str::<Profile>(json).is_ok()
+    }
+
     /// Reads a saved profile. Anything unreadable gives a fresh one, so a
     /// damaged file never stops the game from starting.
     pub fn from_json(json: &str) -> Profile {

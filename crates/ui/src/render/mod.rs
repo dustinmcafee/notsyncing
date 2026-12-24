@@ -171,7 +171,11 @@ impl App {
         match self.overlay {
             Some(Overlay::Help) => self.render_help(area, buf),
             Some(Overlay::Sheet) => self.render_sheet(area, buf),
-            Some(Overlay::ConfirmQuit) => self.render_confirm_quit(area, buf),
+            Some(Overlay::ConfirmQuit) => self.render_confirm(area, buf, "Abandon this run?"),
+            Some(Overlay::ConfirmExit) => {
+                self.render_confirm(area, buf, "Abandon this run and quit?");
+            }
+            Some(Overlay::Pause) => self.render_pause(area, buf),
             None => {}
         }
     }

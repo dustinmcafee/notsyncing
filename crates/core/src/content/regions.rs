@@ -156,10 +156,20 @@ impl Region {
         }
     }
 
+    /// Reclaiming the map can relieve at most this much memory on a floor.
+    /// Each cell is a quarter of a megabyte, so this is also how much of the
+    /// map can go: once it is spent kswapd stops.
+    pub const fn reclaim_credit_mb(self) -> i32 {
+        match self {
+            Region::Stack | Region::PageCache => 60,
+            _ => 40,
+        }
+    }
+
     /// Pressure the floor starts at, in permille.
     pub const fn start_pressure(self) -> i32 {
         match self {
-            Region::Heap => 500,
+            Region::Heap => 450,
             Region::Stack => 510,
             Region::Libs => 520,
             Region::PageCache => 530,
@@ -176,6 +186,21 @@ impl Region {
             Region::Heap | Region::Stack | Region::Gate => 2,
             Region::Libs | Region::PageCache | Region::Slab | Region::Ring => 3,
             Region::Irq => 4,
+        }
+    }
+
+    /// The kernel's leak grows by a quarter-megabyte per tick for every this
+    /// many ticks spent on the floor, so that staying always ends with the
+    /// OOM killer. Zero where the floor's guardian is the clock instead.
+    pub fn kernel_leak_ramp(self) -> u32 {
+        match self {
+            Region::Heap => 40,
+            Region::Stack => 120,
+            Region::Libs => 38,
+            Region::PageCache => 55,
+            Region::Slab => 42,
+            Region::Irq => 32,
+            Region::Gate | Region::Ring => 0,
         }
     }
 

@@ -233,17 +233,42 @@ impl Game {
             }
             (Syscall::Mmap, Some(pos)) => {
                 let was_wall = self.map.tiles[pos] == Tile::Wall;
-                self.map.tiles[pos] = Tile::Floor;
-                self.map.seen[pos] = true;
-                self.map.last_used[pos] = self.tick;
-                // A freshly mapped page is memory in use.
-                self.kmem_q += 1;
+                // Reclaimed ground comes back a run at a time: the mapping
+                // carries on in a straight line over whatever void follows.
+                // A wall is one page, and no more.
+                let from = self.player_pos();
+                let (dx, dy) = (pos.x - from.x, pos.y - from.y);
+                let step = Pos::new(dx.signum(), dy.signum());
+                // Only along one of the eight straight lines from the
+                // player: an off-line target is a single page.
+                let straight = dx == 0 || dy == 0 || dx.abs() == dy.abs();
+                let mut cells = vec![pos];
+                while !was_wall && straight && cells.len() < content::MMAP_RUN {
+                    let last = cells[cells.len() - 1];
+                    let next = Pos::new(last.x + step.x, last.y + step.y);
+                    let void = self.map.interior(next)
+                        && self.map.tiles[next] == Tile::Void
+                        && self.entity_at(next).is_none();
+                    if !void {
+                        break;
+                    }
+                    cells.push(next);
+                }
+                for &cell in &cells {
+                    self.map.tiles[cell] = Tile::Floor;
+                    self.map.seen[cell] = true;
+                    self.map.last_used[cell] = self.tick;
+                    // A freshly mapped page is memory in use.
+                    self.kmem_q += 1;
+                }
                 let addr = self.addr(pos);
                 ev.push(Event::Mapped {
                     pos,
                     addr,
                     was_wall,
+                    pages: cells.len() as u32,
                 });
+                ev.extend(cells[1..].iter().map(|&pos| Event::MappedAlso { pos }));
             }
             (Syscall::Madvise, _) => {
                 let me = self.entity_mut(pid)?;

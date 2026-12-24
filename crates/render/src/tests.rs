@@ -332,3 +332,116 @@ fn drawing_a_frame_is_fast_enough_to_animate() {
     // release build is several times faster.
     assert!(per_frame.as_millis() < 900, "{per_frame:?} per frame");
 }
+
+#[test]
+fn the_map_button_explores_stops_and_takes_the_exit() {
+    let mut r = Renderer::new();
+    for (w, h) in [(1280, 800), (540, 1100)] {
+        let mut app = playing(3);
+        r.update(&app, 2000);
+        frame(&mut r, &app, w, h);
+        // It sits on the map, and wins over the cell underneath it.
+        let geom = r.map.expect("the map was drawn");
+        let (x, y) = centre_of(&r, Input::Explore);
+        assert!(geom.area.contains(x, y));
+        click(&r, &mut app, Input::Explore);
+        assert!(app.is_exploring());
+
+        // While it walks, the same button stops it, and only stops it.
+        frame(&mut r, &app, w, h);
+        let (bx, by) = centre_of(&r, Input::StopWalk);
+        assert!(
+            by == y && (bx - x).abs() < 40.0,
+            "it is the same button, in the same corner"
+        );
+        click(&r, &mut app, Input::StopWalk);
+        assert!(!app.is_exploring());
+        assert_eq!(app.overlay(), None);
+
+        // Standing on the exit, it is the way down.
+        let bot = Bot { explore: 0 };
+        for _ in 0..2000 {
+            if app.game().on_exit() || app.game().is_over() {
+                break;
+            }
+            let action = bot.choose(app.game());
+            app.perform(action);
+        }
+        assert!(
+            app.game().on_exit() && !app.game().is_over(),
+            "the bot reaches the first exit on this seed"
+        );
+        frame(&mut r, &app, w, h);
+        click(&r, &mut app, Input::Descend);
+        assert_eq!(app.game().depth, 2);
+    }
+}
+
+#[test]
+fn the_map_button_is_not_drawn_while_aiming() {
+    let mut r = Renderer::new();
+    let mut app = playing(3);
+    frame(&mut r, &app, 1280, 800);
+    assert!(r.hits.iter().any(|(_, i)| *i == Input::Explore));
+    app.input(Input::Sys(notsyncing_core::Syscall::Mmap));
+    assert!(app.aim().is_some(), "mmap has something in reach to aim at");
+    frame(&mut r, &app, 1280, 800);
+    assert!(!r.hits.iter().any(|(_, i)| *i == Input::Explore));
+}
+
+#[test]
+fn the_menu_hint_is_only_offered_where_escape_opens_the_menu() {
+    let mut r = Renderer::new();
+    let mut app = playing(3);
+    frame(&mut r, &app, 1280, 800);
+    let in_play = r.hits.iter().filter(|(_, i)| *i == Input::Cancel).count();
+    assert_eq!(in_play, 1, "the hint beside the log");
+    // After the run, Escape leaves the screen: the only thing offering it is
+    // the summary's own button.
+    finish(&mut app);
+    assert_eq!(app.screen(), Screen::End);
+    frame(&mut r, &app, 1280, 800);
+    let at_end = r.hits.iter().filter(|(_, i)| *i == Input::Cancel).count();
+    assert_eq!(at_end, 1, "the summary's button, and no menu hint");
+}
+
+#[test]
+fn the_pause_menu_is_clickable_and_covers_what_is_under_it() {
+    let mut r = Renderer::new();
+    for (w, h) in [(1280, 800), (540, 1100)] {
+        let mut app = playing(3);
+        frame(&mut r, &app, w, h);
+        // The hint beside the log opens it, for a mouse or a thumb.
+        click(&r, &mut app, Input::Cancel);
+        assert_eq!(app.overlay(), Some(notsyncing_ui::Overlay::Pause));
+        let before = frame(&mut r, &app, w, h);
+        // Its eight rows, over one hit the size of the window that closes it.
+        assert_eq!(r.hits.len(), 9);
+        assert_eq!(r.hits[0].1, Input::Cancel);
+        assert!(r.hits[1..].iter().all(|(_, i)| matches!(i, Input::Pick(_))));
+
+        // Changing the theme from here recolours the frame at once.
+        click(&r, &mut app, Input::Pick(3));
+        assert_eq!(app.overlay(), Some(notsyncing_ui::Overlay::Pause));
+        assert_ne!(frame(&mut r, &app, w, h), before);
+
+        // A click anywhere off the menu resumes: over the map, and over the
+        // panels beside it too.
+        for (x, y) in [
+            (2.0, h as f32 / 2.0),
+            (w as f32 - 3.0, 3.0),
+            (w as f32 - 3.0, h as f32 - 3.0),
+        ] {
+            if app.overlay().is_none() {
+                app.input(Input::Cancel);
+            }
+            assert_eq!(app.overlay(), Some(notsyncing_ui::Overlay::Pause));
+            frame(&mut r, &app, w, h);
+            assert_eq!(r.input_at(x, y), Some(Input::Cancel), "at {x},{y}");
+            app.input(r.input_at(x, y).unwrap());
+            assert_eq!(app.overlay(), None, "at {x},{y}");
+        }
+        assert_eq!(app.overlay(), None);
+        assert_eq!(app.screen(), Screen::Play);
+    }
+}

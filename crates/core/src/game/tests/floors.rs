@@ -350,6 +350,7 @@ fn kswapd_works_double_on_the_stack() {
         g.step(Action::Wait);
         g.stats.reclaimed - before
     };
-    assert_eq!(reclaimed_in(Region::Heap), 3);
-    assert_eq!(reclaimed_in(Region::Stack), 6);
+    let rate = reclaim_rate(700) as u32;
+    assert_eq!(reclaimed_in(Region::Heap), rate);
+    assert_eq!(reclaimed_in(Region::Stack), 2 * rate);
 }

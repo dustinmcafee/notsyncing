@@ -12,16 +12,22 @@ use notsyncing_ui::{App, AppConfig, Input};
 use std::path::PathBuf;
 
 /// One running game: its state, its renderer and where it saves.
+/// While playing, progress is written at most this often. Leaving the app
+/// always writes it at once.
+const SAVE_EVERY_MS: u32 = 5_000;
+
 pub struct Session {
     app: App,
     renderer: Renderer,
     storage: Storage,
+    /// Time since progress was last written.
+    since_save_ms: u32,
 }
 
 impl Session {
     /// Starts the game. `data_dir` is the app's private files directory.
     pub fn new(seed: u64, today: u32, data_dir: Option<PathBuf>) -> Self {
-        let storage = Storage::new(data_dir);
+        let mut storage = Storage::new(data_dir);
         let app = App::new(AppConfig {
             seed,
             today,
@@ -31,6 +37,7 @@ impl Session {
             app,
             renderer: Renderer::new(),
             storage,
+            since_save_ms: 0,
         }
     }
 
@@ -49,7 +56,12 @@ impl Session {
         self.renderer.update(&self.app, dt);
         self.renderer.draw(&self.app, w, h);
         out.copy_from_slice(self.renderer.rgba());
-        self.persist();
+        // Writing flushes to storage, and this is the thread that draws:
+        // not on every frame that something changed.
+        self.since_save_ms = self.since_save_ms.saturating_add(dt);
+        if self.since_save_ms >= SAVE_EVERY_MS {
+            self.persist();
+        }
         true
     }
 
@@ -60,10 +72,11 @@ impl Session {
         }
     }
 
-    /// The system back gesture: close whatever is open, step back a screen,
-    /// ask before abandoning a run, and leave from the title.
+    /// The system back gesture is Escape: it closes whatever is open, steps
+    /// back a screen, opens the pause menu during a run, and leaves from the
+    /// title.
     pub fn back(&mut self) {
-        self.app.input(Input::Quit);
+        self.app.input(Input::Cancel);
     }
 
     /// A character from a hardware keyboard, or one of the named keys.
@@ -84,6 +97,7 @@ impl Session {
     /// Writes out anything unsaved. Called every frame, and when the
     /// activity is paused, which may be the last thing it ever hears.
     pub fn persist(&mut self) {
+        self.since_save_ms = 0;
         if let Some(profile) = self.app.take_save() {
             self.storage.save_profile(&profile);
         }
@@ -135,7 +149,7 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notsyncing_ui::Screen;
+    use notsyncing_ui::{Overlay, Screen};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -219,9 +233,21 @@ mod tests {
         let mut s = Session::new(1, 20_000, None);
         s.key(Key::Enter);
         assert_eq!(s.app().screen(), Screen::Play);
+        // In a run, back opens the menu, and back again closes it.
         s.back();
-        assert!(s.app().overlay().is_some(), "leaving a run asks first");
+        assert_eq!(s.app().overlay(), Some(Overlay::Pause));
         s.back();
+        assert_eq!(s.app().overlay(), None);
+        assert_eq!(s.app().screen(), Screen::Play);
+
+        // Leaving the run is on the menu, and asks first.
+        s.back();
+        for _ in 0..6 {
+            s.key(Key::Down);
+        }
+        s.key(Key::Enter);
+        assert_eq!(s.app().overlay(), Some(Overlay::ConfirmQuit));
+        s.key(Key::Enter);
         assert_eq!(s.app().screen(), Screen::Title);
         assert!(!s.should_quit());
         s.back();
@@ -273,5 +299,38 @@ mod tests {
             "the next launch sees it"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playing_saves_now_and_then_and_leaving_saves_at_once() {
+        let dir =
+            std::env::temp_dir().join(format!("notsyncing-android-{}-pace", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::new(1, 20_000, Some(dir.clone()));
+        let (w, h) = (64u32, 64u32);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        // Starting a run changes the profile, but one frame does not write it.
+        s.key(Key::Enter);
+        assert!(s.frame(&mut out, w, h, 16));
+        assert!(!dir.join("profile.json").exists());
+        // Leaving the app does, at once.
+        s.persist();
+        assert!(dir.join("profile.json").exists());
+
+        // And so does simply playing on for long enough.
+        std::fs::remove_file(dir.join("profile.json")).unwrap();
+        s.key(Key::Escape);
+        for _ in 0..3 {
+            s.key(Key::Down);
+        }
+        s.key(Key::Enter); // a setting changed: something to save
+        let mut frames = 0;
+        while !dir.join("profile.json").exists() {
+            assert!(s.frame(&mut out, w, h, 250));
+            frames += 1;
+            assert!(frames <= SAVE_EVERY_MS / 250 + 1, "never saved");
+        }
+        assert!(frames > 1, "not on the very next frame");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

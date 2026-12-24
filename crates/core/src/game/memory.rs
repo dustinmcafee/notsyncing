@@ -9,8 +9,6 @@ use crate::event::Event;
 use crate::grid::Pos;
 use crate::map::Tile;
 
-/// Reclaiming the map can relieve at most this much memory per floor.
-pub(super) const RECLAIM_CREDIT_MB: i32 = 40;
 /// A pressure stage is only left once pressure is this far below its
 /// threshold, so the log does not flap around a boundary.
 const STAGE_HYSTERESIS: i32 = 50;
@@ -76,10 +74,16 @@ impl Game {
         if !self.rules.pressure {
             return;
         }
-        self.kmem_q += self.region.kernel_leak_rate();
+        self.floor_ticks += 1;
+        self.kmem_q += self.leak_rate();
+        // kswapd works only while there is something left for it to free.
+        // After that the map stops going, and nothing holds pressure back.
         let wanted = content::reclaim_rate(self.pressure()) * self.region.reclaim_mult();
-        if wanted > 0 {
-            self.reclaim(wanted, ev);
+        if wanted > 0 && self.reclaim_left > 0 {
+            self.reclaim(wanted.min(self.reclaim_left as usize), ev);
+            if self.reclaim_left == 0 {
+                ev.push(Event::ReclaimSpent);
+            }
         }
 
         let permille = self.pressure();
@@ -94,6 +98,61 @@ impl Game {
         if permille >= OOM_ON && self.oom_killer().is_none() {
             self.invoke_oom(ev);
         }
+
+        // Out of memory with nobody to kill is how a machine really ends. It
+        // can only happen to a player the OOM killer will not touch.
+        if permille >= 1000 && self.oom_target().is_none() {
+            self.panic_ticks += 1;
+            let left = content::PANIC_GRACE.saturating_sub(self.panic_ticks);
+            if left == 0 {
+                self.state = RunState::Dead {
+                    by: Kind::OomKiller,
+                };
+                ev.push(Event::Panic);
+            } else if self.panic_ticks == 1 || left.is_multiple_of(10) || left == 5 {
+                ev.push(Event::PanicSoon { left });
+            }
+        } else {
+            self.panic_ticks = 0;
+        }
+    }
+
+    /// What the kernel leaks this tick, in quarter-megabytes: the region's
+    /// rate, plus more the longer the floor has been running. Nothing here
+    /// can be held for ever.
+    pub fn leak_rate(&self) -> i32 {
+        let base = self.region.kernel_leak_rate();
+        match self.region.kernel_leak_ramp() {
+            0 => base,
+            ramp => base + (self.floor_ticks / ramp) as i32,
+        }
+    }
+
+    /// Ticks until the OOM killer is called if nothing else changes: nobody
+    /// dies, nothing is shed, and kswapd frees nothing more. `None` if it is
+    /// already here, or further off than is worth saying.
+    pub fn ticks_to_oom(&self) -> Option<u32> {
+        if !self.rules.pressure || self.oom_killer().is_some() {
+            return None;
+        }
+        let rss = self.process_rss();
+        let pressure = |kmem_q: i32| (rss + kmem_q.div_euclid(4)).max(0) * 1000 / FLOOR_RAM;
+        let base = self.region.kernel_leak_rate();
+        let ramp = self.region.kernel_leak_ramp();
+        let mut kmem_q = self.kmem_q;
+        for t in 1..=content::OOM_FORECAST {
+            let floor_ticks = self.floor_ticks + t;
+            kmem_q += base
+                + if ramp == 0 {
+                    0
+                } else {
+                    (floor_ticks / ramp) as i32
+                };
+            if pressure(kmem_q) >= OOM_ON {
+                return Some(t);
+            }
+        }
+        None
     }
 
     fn stage_for(permille: i32) -> u8 {
@@ -134,7 +193,8 @@ impl Game {
         let cells: Vec<Pos> = candidates.iter().map(|&(_, y, x)| Pos::new(x, y)).collect();
         for &p in &cells {
             self.map.tiles[p] = Tile::Void;
-            self.kmem_q = (self.kmem_q - 1).max(self.kmem_floor_q);
+            self.kmem_q -= 1;
+            self.reclaim_left -= 1;
         }
         self.pickups.retain(|k| !cells.contains(&k.pos));
         self.stats.reclaimed += cells.len() as u32;
@@ -212,7 +272,9 @@ impl Game {
         let target_mb = self.region.start_pressure() * FLOOR_RAM / 1000;
         let others = self.process_rss() - self.player().rss.max(0);
         self.kmem_q = (target_mb - others - content::NOMINAL_PLAYER_RSS) * 4;
-        self.kmem_floor_q = self.kmem_q - RECLAIM_CREDIT_MB * 4;
+        self.reclaim_left = self.region.reclaim_credit_mb() * 4;
         self.pressure_stage = 0;
+        self.floor_ticks = 0;
+        self.panic_ticks = 0;
     }
 }
