@@ -1,0 +1,85 @@
+name: Release
+
+# Builds the desktop executables for Linux, Windows and macOS, and the
+# Android APK, whenever a version tag is pushed.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: notsyncing-linux-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: notsyncing-windows-x86_64.zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: notsyncing-macos-arm64.tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            archive: notsyncing-macos-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test -p notsyncing-core -p notsyncing-ui -p notsyncing-render
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p notsyncing -p notsyncing-term
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/release/notsyncing target/${{ matrix.target }}/release/notsyncing-term dist/
+          cp README.md crates/render/assets/OFL.txt dist/
+          tar -czf ${{ matrix.archive }} -C dist .
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/notsyncing.exe, target/${{ matrix.target }}/release/notsyncing-term.exe, README.md, crates/render/assets/OFL.txt dist/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install the NDK and cargo-ndk
+        run: |
+          sdkmanager "ndk;27.1.12297006"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - name: Build the APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notsyncing-android-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
