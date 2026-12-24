@@ -10,10 +10,12 @@ network card, and transmit yourself off the box before the panic.
 
 ## The three rules
 
-1. **Your health is your threat.** Health is your resident memory. When the
+1. **Your health is your threat.** Health is your resident memory, and so
+   is your strength: the more you hold, the harder you hit. When the
    machine runs out, the OOM killer arrives and kills whichever process on
    the floor holds the most. Being healthy makes you the target. Shed
-   memory, or make sure something else is bigger. Every process is drawn as
+   memory and you are safer and weaker; or make sure something else is
+   bigger. Every process is drawn as
    an orb the size of its memory, so you can see who that is.
 2. **The map is evicted least-recently-used first.** Pressure rises every
    tick. Past 60%, `kswapd` reclaims ground you have seen but are not
@@ -108,7 +110,7 @@ frontend only translates its own keys, clicks or touches.
 ## Development
 
 ```sh
-cargo test                  # about 220 tests
+cargo test                  # about 230 tests
 cargo clippy --all-targets
 
 # Bot win rates and causes of death, per class:

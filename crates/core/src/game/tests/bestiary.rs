@@ -548,8 +548,10 @@ fn killing_the_watchdog_opens_the_way_out() {
 #[test]
 fn hostiles_prefer_the_player_but_will_take_a_fork() {
     let mut g = bare_game(14);
-    toughen(&mut g);
+    // Fork first: a fork takes a quarter of its parent, and the parent is
+    // about to be made enormous.
     g.step(sys(Syscall::Fork));
+    toughen(&mut g);
     let child = g.children().next().unwrap();
     let (child, child_pos) = (child.pid, child.pos);
     let me = g.player_pos();

@@ -60,7 +60,7 @@ impl Tip {
             Tip::Hostile => "It has seen you. top, on the right, lists every process in view.",
             Tip::Hurt => "RES is your health. Walk over + to map free pages back in.",
             Tip::Pages => {
-                "Memory is also your OOM score. The fuller you are, the likelier the OOM killer picks you."
+                "Memory is health, strength and OOM score at once: the fuller you are, the harder you hit and the likelier the OOM killer picks you."
             }
             Tip::Pressure => {
                 "Past 60% pressure, kswapd evicts ground you have seen but are not looking at, oldest first."
@@ -119,7 +119,7 @@ mod tests {
         all.dedup();
         assert_eq!(all.len(), Tip::ALL.len());
         for tip in Tip::ALL {
-            assert!(tip.text().len() > 20 && tip.text().len() < 110, "{tip:?}");
+            assert!(tip.text().len() > 20 && tip.text().len() < 150, "{tip:?}");
         }
     }
 }

@@ -416,3 +416,23 @@ fn memory_carried_on_to_a_floor_counts_against_it() {
     );
     assert!(pressure_with(24) <= nominal - 90, "a small one leaves room");
 }
+
+#[test]
+fn an_oom_killer_with_nobody_left_to_kill_leaves() {
+    // A kernel thread has no score, so once the only other process is gone
+    // there is no target at all, however high pressure stays.
+    let mut g = Game::with_rules(5, Class::Kthread, PRESSURE_ONLY);
+    let cell = far_cell(&g);
+    let orphan = spawn_at(&mut g, Kind::Orphan, cell);
+    g.entity_mut(orphan).unwrap().awake = false;
+    set_pressure(&mut g, OOM_ON + 60);
+    g.step(Action::Wait);
+    assert!(g.oom_killer().is_some());
+    wait_for(&mut g, 80, |e| matches!(e, Event::OomKill { .. }));
+    assert!(g.pressure() >= OOM_OFF, "pressure is still high");
+    wait_for(&mut g, 3, |e| matches!(e, Event::OomDone { .. }));
+    assert!(g.oom_killer().is_none());
+    // And it is not called back while there is still nobody to take.
+    let ev = wait(&mut g, 10);
+    assert!(!any(&ev, |e| matches!(e, Event::OomInvoked { .. })));
+}

@@ -32,20 +32,21 @@ fn the_fd_table_has_three_slots_numbered_from_three() {
     );
     assert_eq!(g.pickup_at(here).unwrap().loot, Loot::Fd(FdItem::CapKill));
 
-    // Using one frees its slot, and the next pickup takes the lowest free.
+    // Using one frees its slot, and what was left underfoot is picked up
+    // at once, into the lowest free slot.
     let pid = g.player;
     g.entity_mut(pid).unwrap().rss = 10;
-    g.step(Action::UseFd(1, None));
-    assert_eq!(g.fds[1], None);
-    let mut ev = Vec::new();
-    g.collect(here, &mut ev);
-    assert_eq!(
-        ev,
-        vec![Event::GotFd {
-            item: FdItem::CapKill,
-            fd: 4
-        }]
+    let ev = g.step(Action::UseFd(1, None));
+    assert!(
+        any(&ev, |e| *e
+            == Event::GotFd {
+                item: FdItem::CapKill,
+                fd: 4
+            }),
+        "{ev:?}"
     );
+    assert_eq!(g.fds[1], Some(FdItem::CapKill));
+    assert!(g.pickup_at(here).is_none());
     assert_eq!(g.stats.items_used, 1);
 }
 
@@ -329,7 +330,8 @@ fn libpthread_allows_a_third_fork_and_makes_forks_hit_harder() {
     assert_eq!(g.check(Syscall::Fork, None), Err(Errno::Eagain));
     let child = g.children().next().unwrap();
     let (lo, hi) = Kind::Child.proto().atk;
-    assert_eq!(g.attack_of(child), (lo + 2, hi + 2));
+    let weight = child.rss / MELEE_RSS_PER_POINT;
+    assert_eq!(g.attack_of(child), (lo + 2 + weight, hi + 2 + weight));
     check_invariants(&g);
 }
 

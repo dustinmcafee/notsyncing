@@ -226,13 +226,13 @@ impl Region {
     /// How many picks from the spawn table the floor gets.
     pub fn spawn_budget(self) -> usize {
         match self {
-            Region::Heap => 7,
-            Region::Stack => 8,
-            Region::Libs => 6,
-            Region::PageCache => 8,
+            Region::Heap => 9,
+            Region::Stack => 10,
+            Region::Libs => 8,
+            Region::PageCache => 10,
             Region::Gate => 2,
-            Region::Slab => 6,
-            Region::Irq => 8,
+            Region::Slab => 8,
+            Region::Irq => 9,
             Region::Ring => 3,
         }
     }

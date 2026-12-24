@@ -622,7 +622,7 @@ fn help_opens_and_any_key_closes_it_without_acting() {
         let text = frame(&mut app, w, h);
         assert!(text.contains("man notsyncing"), "{text}");
         assert!(
-            text.contains("RES is your health and your OOM score."),
+            text.contains("RES is health, strength and OOM score."),
             "{text}"
         );
     }
@@ -962,7 +962,17 @@ fn the_oom_killer_is_announced_everywhere() {
     let mut app = wait_for_the_oom_killer();
     app.tick(5000);
     let text = frame(&mut app, 80, 24);
-    for needle in ["K hunting you", "71 oom_kill", "oom-killer"] {
+    // In the log, with a line introducing it the first time it is ever met.
+    assert!(
+        app.log
+            .iter()
+            .any(|l| l.text.starts_with("invoked oom-killer"))
+    );
+    assert!(app.log.iter().any(|l| {
+        l.text
+            .starts_with("new: the OOM killer. Arrives when memory runs out")
+    }));
+    for needle in ["K hunting you", "71 oom_kill"] {
         assert!(text.contains(needle), "missing {needle:?} in\n{text}");
     }
     // It is drawn on the map wherever it is, seen or not.
@@ -1030,7 +1040,7 @@ fn a_boss_in_view_gets_a_health_bar() {
     app.game.entities.push(boss);
     let text = frame(&mut app, 80, 24);
     assert!(
-        text.contains("Boss[") && text.contains("sched 64M"),
+        text.contains("Boss[") && text.contains(&format!("sched {}M", Kind::Scheduler.proto().rss)),
         "{text}"
     );
     assert!(text.contains("9001 sched"), "{text}");
@@ -1382,4 +1392,51 @@ fn recordings_only_hold_actions_that_took_time() {
         ]
     );
     assert!(replay.actions[3..].iter().all(|a| *a == Action::Wait));
+}
+
+#[test]
+fn each_kind_of_process_is_introduced_once_ever() {
+    let mut app = quiet(1);
+    let me = app.game().player_pos();
+    let g = app.game();
+    let spot = g
+        .map
+        .tiles
+        .positions()
+        .find(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) == 4)
+        .unwrap();
+    app.game
+        .entities
+        .push(Entity::spawn(9001, Kind::Spinlock, spot, u64::MAX / 2));
+    app.input(Input::Wait);
+    let intro = |app: &App| {
+        app.log
+            .iter()
+            .filter(|l| l.text.starts_with("new: spinlock. Does not move."))
+            .count()
+    };
+    assert_eq!(intro(&app), 1);
+    app.input(Input::Wait);
+    assert_eq!(intro(&app), 1, "only when first seen");
+    assert!(app.profile().kinds.contains(&Kind::Spinlock));
+
+    // A later run with the same profile does not introduce it again.
+    let profile = app.profile().clone();
+    let mut again = app_with(2, &profile);
+    again.input(Input::Confirm);
+    again.game.entities.retain(|e| e.is_player());
+    let me = again.game().player_pos();
+    let g = again.game();
+    let spot = g
+        .map
+        .tiles
+        .positions()
+        .find(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor && p.cheb(me) == 4)
+        .unwrap();
+    again
+        .game
+        .entities
+        .push(Entity::spawn(9001, Kind::Spinlock, spot, u64::MAX / 2));
+    again.input(Input::Wait);
+    assert_eq!(intro(&again), 0);
 }

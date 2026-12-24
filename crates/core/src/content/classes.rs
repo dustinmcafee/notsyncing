@@ -50,8 +50,8 @@ static SH: ClassSpec = ClassSpec {
 
 static DAEMON: ClassSpec = ClassSpec {
     comm: "sshd",
-    rss: 56,
-    atk: (3, 6),
+    rss: 52,
+    atk: (2, 5),
     nice: 0,
     kit: [
         Syscall::Sigaction,
@@ -83,8 +83,8 @@ static CRON: ClassSpec = ClassSpec {
 static PYTHON: ClassSpec = ClassSpec {
     comm: "python3",
     rss: 72,
-    atk: (5, 9),
-    nice: 4,
+    atk: (3, 7),
+    nice: 5,
     kit: [
         Syscall::Kill,
         Syscall::Exec,
@@ -99,7 +99,7 @@ static PYTHON: ClassSpec = ClassSpec {
 static RUST: ClassSpec = ClassSpec {
     comm: "cargo",
     rss: 24,
-    atk: (5, 8),
+    atk: (6, 9),
     nice: -1,
     kit: [Syscall::Fork, Syscall::Kill, Syscall::Mmap, Syscall::Mlock],
     blurb: "Tiny, quick, and it does not leak.",
@@ -173,8 +173,11 @@ impl Class {
     }
 }
 
+/// The player and their forks hit one harder for every this many megabytes
+/// they hold: memory is health, threat and strength at once.
+pub const MELEE_RSS_PER_POINT: i32 = 12;
 /// What `cargo` gives each fork, since it does not take it from itself.
-pub const RUST_FORK_RSS: i32 = 10;
+pub const RUST_FORK_RSS: i32 = 14;
 /// How often `crond`'s quantum refills, in ticks.
 pub const CRON_REFILL_PERIOD: u32 = 30;
 /// Handlers `sshd` starts each floor with.

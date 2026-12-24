@@ -140,7 +140,7 @@ impl Syscall {
                 "Map a page: turn a nearby void or wall cell into floor. The way across ground that has been reclaimed, and through walls at a higher price."
             }
             Syscall::Madvise => {
-                "MADV_DONTNEED. Give back a quarter of your memory. It costs no quantum, only health, and it is the quickest way to stop being the biggest process on the floor."
+                "MADV_DONTNEED. Give back a quarter of your memory. It costs no quantum, only health and the strength that goes with it, and it is the quickest way to stop being the biggest process on the floor."
             }
             Syscall::Nice => {
                 "Raise your own priority for a dozen ticks. You get more turns than everything around you, and your OOM score rises while it lasts."

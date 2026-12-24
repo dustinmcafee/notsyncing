@@ -319,7 +319,12 @@ fn oom_killer(g: &mut Game, pid: Pid, ev: &mut Vec<Event>) {
     }
     let Some(me) = g.entity(pid) else { return };
     let pos = me.pos;
-    let Some(target) = g.oom_target() else { return };
+    let Some(target) = g.oom_target() else {
+        // Nothing left that it may kill: it does not wait around in the way.
+        g.entities.retain(|e| e.pid != pid);
+        ev.push(Event::OomDone { permille });
+        return;
+    };
     let (target_pid, target_pos) = (target.pid, target.pos);
 
     if pos.cheb(target_pos) <= 1 {

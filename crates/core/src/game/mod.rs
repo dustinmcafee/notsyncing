@@ -315,17 +315,25 @@ impl Game {
         }
     }
 
-    /// Damage range of an entity's attack.
+    /// Damage range of an entity's attack. The player and their forks hit
+    /// harder the more memory they hold and can hold.
     pub fn attack_of(&self, e: &Entity) -> (i32, i32) {
+        // Half what it holds now and half what it could hold, so that being
+        // hurt blunts the blow without turning a bad fight into a hopeless one.
+        let weight = (e.rss.max(0) + e.rss_max) / 2 / content::MELEE_RSS_PER_POINT;
         match e.kind {
-            Kind::Player => self.class.spec().atk,
+            Kind::Player => {
+                let (lo, hi) = self.class.spec().atk;
+                (lo + weight, hi + weight)
+            }
             Kind::Child => {
                 let (lo, hi) = e.kind.proto().atk;
-                let bonus = if self.has_perk(Perk::Libpthread) {
-                    2
-                } else {
-                    0
-                };
+                let bonus = weight
+                    + if self.has_perk(Perk::Libpthread) {
+                        2
+                    } else {
+                        0
+                    };
                 (lo + bonus, hi + bonus)
             }
             kind => kind.proto().atk,

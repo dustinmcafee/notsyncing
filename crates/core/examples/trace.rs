@@ -75,6 +75,40 @@ fn main() {
         g.oom_killer().map(|k| k.pos),
         g.oom_target().map(|t| (t.kind, t.pid, t.pos, t.rss))
     );
+    println!(
+        "exit at {:?} (gate shut: {}); the map around the player:",
+        g.map.exit,
+        g.map.gate_shut()
+    );
+    for y in me.y - 6..=me.y + 6 {
+        let row: String = (me.x - 20..=me.x + 20)
+            .map(|x| {
+                let p = notsyncing_core::Pos::new(x, y);
+                if p == me {
+                    return '@';
+                }
+                if let Some(e) = g.entity_at(p) {
+                    return e.glyph();
+                }
+                match g.map.tiles.get(p) {
+                    None => ' ',
+                    Some(notsyncing_core::Tile::Wall) => '#',
+                    Some(notsyncing_core::Tile::Floor) => {
+                        if g.map.is_locked(p) {
+                            ':'
+                        } else {
+                            '.'
+                        }
+                    }
+                    Some(notsyncing_core::Tile::Void) => '~',
+                    Some(notsyncing_core::Tile::Exit) => '>',
+                    Some(notsyncing_core::Tile::Gate) => '=',
+                    Some(notsyncing_core::Tile::Plt) => '^',
+                }
+            })
+            .collect();
+        println!("  {row}");
+    }
     println!("player at {me:?}; nearby:");
     for e in g
         .entities

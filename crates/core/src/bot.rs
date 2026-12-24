@@ -220,7 +220,7 @@ impl Bot {
         let solid: Vec<Pos> = g
             .entities
             .iter()
-            .filter(|e| e.kind.invulnerable() && !e.is_kernel())
+            .filter(|e| e.kind.invulnerable())
             .map(|e| e.pos)
             .collect();
         let passable = |c: Pos| g.map.passable(c) && !solid.contains(&c);
@@ -254,7 +254,7 @@ impl Bot {
             let wanted: Vec<Pos> = g
                 .pickups
                 .iter()
-                .filter(|k| g.map.is_seen(k.pos))
+                .filter(|k| g.map.is_seen(k.pos) && k.pos != me)
                 .filter(|k| match k.loot {
                     Loot::Pages(_) => hurt && g.class.uses_pages(),
                     Loot::Fd(_) => g.fds.iter().any(|f| f.is_none()),

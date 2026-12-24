@@ -982,7 +982,21 @@ impl App {
             self.push_log(Tone::Kernel, note.to_string());
         }
         self.tip(Tip::Start);
-        if self.profile.discover(&self.game) {
+        self.discover();
+    }
+
+    /// Adds what the run has shown to the codex, and introduces each kind of
+    /// process the first time it is ever met.
+    fn discover(&mut self) {
+        let new = self.profile.discover_kinds(&self.game);
+        if self.viewer.is_none() {
+            for kind in &new {
+                let man = kind.proto().man;
+                let first = man.split_inclusive(". ").next().unwrap_or(man).trim_end();
+                self.push_log(Tone::Tip, format!("new: {}. {first}", kind.name()));
+            }
+        }
+        if !new.is_empty() | self.profile.discover(&self.game) {
             self.dirty = true;
         }
     }
@@ -1033,9 +1047,7 @@ impl App {
         }
         if live {
             self.tips_for_state();
-            if self.profile.discover(&self.game) {
-                self.dirty = true;
-            }
+            self.discover();
             if self.game.is_over() {
                 self.finish_run();
             }

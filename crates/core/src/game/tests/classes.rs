@@ -17,7 +17,8 @@ fn every_class_starts_from_its_spec() {
         );
         assert_eq!(g.learned, spec.kit);
         assert_eq!(g.comm(p), spec.comm);
-        assert_eq!(g.attack_of(p), spec.atk);
+        let weight = spec.rss / MELEE_RSS_PER_POINT;
+        assert_eq!(g.attack_of(p), (spec.atk.0 + weight, spec.atk.1 + weight));
         assert_eq!(g.stats.peak_rss, spec.rss);
         check_invariants(&g);
     }
@@ -184,4 +185,53 @@ fn only_kworker_mends_on_its_own() {
         wait(&mut g, 30);
         assert_eq!(g.player().rss, 10, "{class:?}");
     }
+}
+
+#[test]
+fn the_more_memory_you_hold_the_harder_you_hit() {
+    let mut g = bare(Class::Sh);
+    let pid = g.player;
+    let (lo, hi) = Class::Sh.spec().atk;
+    // Capacity stays 48M throughout: the bonus is a point per 12M of the
+    // average of what is held and what could be.
+    for (rss, bonus) in [(48, 4), (36, 3), (24, 3), (12, 2), (1, 2)] {
+        g.entity_mut(pid).unwrap().rss = rss;
+        assert_eq!(
+            g.attack_of(g.player()),
+            (lo + bonus, hi + bonus),
+            "at {rss}M"
+        );
+    }
+    // Shedding memory to dodge the OOM killer costs strength with it.
+    g.entity_mut(pid).unwrap().rss = 48;
+    let before = g.attack_of(g.player());
+    g.step(sys(Syscall::Madvise));
+    assert!(g.attack_of(g.player()).1 < before.1);
+
+    // The damage actually dealt follows the range.
+    let spot = cell_at_distance(&g, 1);
+    let dummy = spawn_at(&mut g, Kind::Mutex, spot);
+    set_rss(&mut g, dummy, 10_000);
+    g.entity_mut(pid).unwrap().rss = 48;
+    let (lo, hi) = g.attack_of(g.player());
+    let mut ev = Vec::new();
+    for _ in 0..60 {
+        g.attack(pid, dummy, &mut ev);
+    }
+    let dealt: Vec<i32> = ev
+        .iter()
+        .filter_map(|e| {
+            if let Event::Hit { dmg, .. } = e {
+                Some(*dmg)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(dealt.len(), 60);
+    assert!(dealt.iter().all(|d| (lo..=hi).contains(d)));
+    assert!(
+        dealt.contains(&lo) && dealt.contains(&hi),
+        "the whole range turns up"
+    );
 }

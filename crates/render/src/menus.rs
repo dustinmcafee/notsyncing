@@ -890,7 +890,7 @@ impl Renderer {
         }
         y += line * 0.5;
         let rules = [
-            "Your memory is your health, and it is also your OOM score. When the machine runs out, the OOM killer K takes the biggest process on the floor. Be smaller than something else, or shed memory with d.",
+            "Your memory is your health, how hard you hit, and your OOM score. When the machine runs out, the OOM killer K takes the biggest process on the floor. Be smaller than something else, or shed memory with d.",
             "Ground you have not seen lately is reclaimed, oldest first. Map it back with m. Ground you have never seen is never taken.",
             "Everything takes turns by priority. A lower nice value means more turns.",
         ];

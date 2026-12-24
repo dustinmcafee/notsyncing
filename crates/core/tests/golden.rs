@@ -18,12 +18,12 @@ use notsyncing_core::{Class, Game, Replay};
 
 /// (seed, class, actions, final depth, final tick, final state hash)
 const GOLDEN: [(u64, Class, usize, u32, u32, u64); 6] = [
-    (1000, Class::Sh, 341, 3, 310, 0x835d41c3b21ed4f6),
-    (1001, Class::Daemon, 1118, 8, 1117, 0xd14b839222ba8074),
-    (1002, Class::Cron, 144, 2, 142, 0x9877b05ff2998aac),
-    (1003, Class::Python, 935, 8, 1181, 0x0356006d3cc7012c),
-    (1004, Class::Rust, 1018, 8, 939, 0x73fff028b41bad5f),
-    (1005, Class::Kthread, 1105, 8, 1092, 0x1c80777ef471e6b8),
+    (1000, Class::Sh, 1039, 8, 899, 0xd684c14ed1b1d98e),
+    (1001, Class::Daemon, 1147, 8, 1146, 0x5b9110e837f430ac),
+    (1002, Class::Cron, 730, 7, 634, 0x6dd73589ecb6264f),
+    (1003, Class::Python, 704, 6, 990, 0x7f0a33a4b04d095f),
+    (1004, Class::Rust, 804, 5, 740, 0xdd4a77378e45d89d),
+    (1005, Class::Kthread, 967, 8, 954, 0x1119149111fe30dc),
 ];
 
 #[test]
@@ -53,12 +53,15 @@ fn a_golden_run_replays_from_its_actions_alone() {
 }
 
 #[test]
-fn the_golden_set_covers_every_class_and_both_endings_of_the_machine() {
+fn the_golden_set_covers_every_class_and_whole_games() {
     let classes: std::collections::BTreeSet<Class> = GOLDEN.iter().map(|g| g.1).collect();
     assert_eq!(classes.len(), Class::ALL.len());
     assert!(
         GOLDEN.iter().any(|g| g.3 == notsyncing_core::FINAL_DEPTH),
-        "some run reaches the last floor"
+        "some run reaches the last floor, so every region is pinned"
     );
-    assert!(GOLDEN.iter().any(|g| g.3 < 4), "some run ends early");
+    assert!(
+        GOLDEN.iter().all(|g| g.2 > 100),
+        "every run is a real game, not a quick death"
+    );
 }

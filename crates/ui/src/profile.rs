@@ -143,9 +143,24 @@ impl Profile {
     /// Adds what a game in progress has shown to the codex. Returns whether
     /// anything was new.
     pub fn discover(&mut self, game: &Game) -> bool {
+        !self.discover_kinds(game).is_empty() | self.discover_rest(game)
+    }
+
+    /// Adds the kinds of process a game has shown, and returns the ones
+    /// never met before, in a stable order.
+    pub fn discover_kinds(&mut self, game: &Game) -> Vec<Kind> {
+        let new: Vec<Kind> = game
+            .met
+            .iter()
+            .copied()
+            .filter(|k| *k != Kind::Player && !self.kinds.contains(k))
+            .collect();
+        self.kinds.extend(new.iter().copied());
+        new
+    }
+
+    fn discover_rest(&mut self, game: &Game) -> bool {
         let before = self.codex_found();
-        self.kinds
-            .extend(game.met.iter().copied().filter(|k| *k != Kind::Player));
         self.syscalls.extend(game.learned.iter().copied());
         self.items.extend(game.fds.iter().flatten().copied());
         self.perks.extend(game.perks.iter().copied());

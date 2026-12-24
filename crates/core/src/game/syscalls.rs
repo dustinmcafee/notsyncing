@@ -333,6 +333,7 @@ impl Game {
                     rss: base,
                     orphaned,
                 });
+                self.pick_up_fd_underfoot(ev);
             }
             (Syscall::Wait, _) => {
                 let reaped = self.dead_children.len() as u32;
@@ -489,7 +490,23 @@ impl Game {
             }
             FdItem::CoreDump => return None,
         }
+        // A slot is free now: take whatever was left underfoot for want of one.
+        if !self.is_over() {
+            self.pick_up_fd_underfoot(ev);
+        }
         Some(ACTION_COST)
+    }
+
+    /// Picks up a file descriptor item lying where the player stands, if
+    /// there is one. It can be there because the table was full on arrival.
+    fn pick_up_fd_underfoot(&mut self, ev: &mut Vec<Event>) {
+        let here = self.player_pos();
+        if matches!(
+            self.pickup_at(here).map(|p| p.loot),
+            Some(content::Loot::Fd(_))
+        ) {
+            self.collect(here, ev);
+        }
     }
 
     /// Throws a process to a random free cell within four steps.
