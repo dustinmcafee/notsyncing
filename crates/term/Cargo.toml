@@ -1,6 +1,6 @@
 [package]
-name = "notsyncing"
-description = "Not Syncing: a roguelike where you are a process in a dying kernel"
+name = "notsyncing-term"
+description = "Not Syncing, a roguelike where you are a process in a dying kernel, in a terminal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "notsyncing"
+name = "notsyncing-term"
 path = "src/main.rs"
 
 [dependencies]

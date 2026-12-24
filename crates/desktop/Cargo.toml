@@ -1,0 +1,22 @@
+[package]
+name = "notsyncing"
+description = "Not Syncing: a roguelike where you are a process in a dying kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "notsyncing"
+path = "src/main.rs"
+
+[dependencies]
+notsyncing-core.workspace = true
+notsyncing-ui.workspace = true
+notsyncing-render.workspace = true
+winit = "0.30"
+softbuffer = "0.4"
+
+[lints]
+workspace = true

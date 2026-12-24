@@ -1,8 +1,8 @@
 //! Terminal frontend for Not Syncing.
 
-mod storage;
-
 use notsyncing_core::Dir;
+use notsyncing_ui::cli::{self, Parsed, parse_keys};
+use notsyncing_ui::storage::{self, Storage};
 use notsyncing_ui::{App, AppConfig, Input, buffer_text};
 use ratatui::DefaultTerminal;
 use ratatui::buffer::Buffer;
@@ -13,19 +13,17 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use storage::Storage;
 
 const ACTIVE_FRAME: Duration = Duration::from_millis(33);
 const IDLE_FRAME: Duration = Duration::from_millis(250);
 
 const USAGE: &str = "\
-notsyncing - a roguelike where you are a process in a dying kernel
+notsyncing-term - Not Syncing in a terminal
 
 USAGE:
-    notsyncing [OPTIONS]
+    notsyncing-term [OPTIONS]
 
 OPTIONS:
     --seed <N>        Seed for the first run (decimal or 0x hex). Default: from the clock.
@@ -42,89 +40,6 @@ OPTIONS:
     -h, --help        Show this help.
     -V, --version     Show the version.
 ";
-
-#[derive(Default)]
-struct Args {
-    seed: Option<u64>,
-    replay: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
-    no_save: bool,
-    dump: Option<(u16, u16)>,
-    keys: String,
-    print_data_dir: bool,
-}
-
-fn parse_seed(s: &str) -> Option<u64> {
-    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => s.parse().ok(),
-    }
-}
-
-fn parse_size(s: &str) -> Option<(u16, u16)> {
-    let (w, h) = s.split_once(['x', 'X'])?;
-    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
-    let mut args = Args::default();
-    while let Some(arg) = argv.next() {
-        let mut value = |name: &str| argv.next().ok_or(format!("{name} needs a value"));
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return Ok(None);
-            }
-            "-V" | "--version" => {
-                println!("notsyncing {}", env!("CARGO_PKG_VERSION"));
-                return Ok(None);
-            }
-            "--seed" => {
-                let v = value("--seed")?;
-                args.seed = Some(parse_seed(&v).ok_or(format!("invalid seed: {v}"))?);
-            }
-            "--replay" => args.replay = Some(PathBuf::from(value("--replay")?)),
-            "--data-dir" => args.data_dir = Some(PathBuf::from(value("--data-dir")?)),
-            "--no-save" => args.no_save = true,
-            "--print-data-dir" => args.print_data_dir = true,
-            "--dump" => {
-                let v = value("--dump")?;
-                args.dump = Some(parse_size(&v).ok_or(format!("invalid size: {v} (want WxH)"))?);
-            }
-            "--keys" => args.keys = value("--keys")?,
-            other => return Err(format!("unknown option: {other}")),
-        }
-    }
-    Ok(Some(args))
-}
-
-/// Parses a `--keys` script into inputs.
-fn parse_keys(script: &str) -> Result<Vec<Input>, String> {
-    let mut out = Vec::new();
-    let mut chars = script.chars();
-    while let Some(c) = chars.next() {
-        if c != '{' {
-            out.push(Input::from_char(c).ok_or(format!("no binding for key {c:?}"))?);
-            continue;
-        }
-        let token: String = chars.by_ref().take_while(|c| *c != '}').collect();
-        out.push(match token.as_str() {
-            "enter" => Input::Confirm,
-            "esc" => Input::Cancel,
-            "tab" => Input::NextPanel,
-            t => {
-                let tap = t
-                    .strip_prefix("tap:")
-                    .and_then(|xy| xy.split_once(','))
-                    .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
-                let (x, y) = tap.ok_or(format!("unknown key token {{{t}}}"))?;
-                Input::TapCell { x, y }
-            }
-        });
-    }
-    Ok(out)
-}
 
 fn now() -> Duration {
     SystemTime::now()
@@ -245,10 +160,17 @@ fn fail(message: String) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(Some(args)) => args,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(e) => return fail(format!("{e}\nTry 'notsyncing --help'.")),
+    let args = match cli::parse_args(std::env::args().skip(1)) {
+        Ok(Parsed::Run(args)) => args,
+        Ok(Parsed::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Version) => {
+            println!("notsyncing-term {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => return fail(format!("{e}\nTry 'notsyncing-term --help'.")),
     };
     let dumping = args.dump.is_some();
     let dir = if args.no_save || dumping {
@@ -321,74 +243,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notsyncing_core::Syscall;
-
-    #[test]
-    fn seeds_parse_as_decimal_or_hex() {
-        assert_eq!(parse_seed("42"), Some(42));
-        assert_eq!(parse_seed("0xff"), Some(255));
-        assert_eq!(parse_seed("0XFF"), Some(255));
-        assert_eq!(parse_seed("nope"), None);
-        assert_eq!(parse_seed("-1"), None);
-    }
-
-    #[test]
-    fn sizes_parse_and_reject_zero() {
-        assert_eq!(parse_size("80x24"), Some((80, 24)));
-        assert_eq!(parse_size("45X30"), Some((45, 30)));
-        assert_eq!(parse_size("0x24"), None);
-        assert_eq!(parse_size("80"), None);
-    }
-
-    #[test]
-    fn key_scripts_mix_plain_keys_and_tokens() {
-        assert_eq!(
-            parse_keys("{enter}l.{tab}{tap:3,14}{esc}>f4").unwrap(),
-            vec![
-                Input::Confirm,
-                Input::Move(Dir::E),
-                Input::Wait,
-                Input::NextPanel,
-                Input::TapCell { x: 3, y: 14 },
-                Input::Cancel,
-                Input::Descend,
-                Input::Sys(Syscall::Fork),
-                Input::Fd(1),
-            ]
-        );
-        assert!(parse_keys("{bogus}").is_err());
-        assert!(parse_keys("{tap:1}").is_err());
-        assert!(parse_keys("Z").is_err());
-    }
-
-    #[test]
-    fn arguments_are_validated() {
-        let parse = |a: &[&str]| parse_args(a.iter().map(|s| s.to_string()));
-        let ok = parse(&[
-            "--seed",
-            "0x10",
-            "--dump",
-            "80x24",
-            "--keys",
-            "hj",
-            "--no-save",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            (ok.seed, ok.dump, ok.keys.as_str(), ok.no_save),
-            (Some(16), Some((80, 24)), "hj", true)
-        );
-        let ok = parse(&["--replay", "a.replay", "--data-dir", "/tmp/x"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(ok.replay, Some(PathBuf::from("a.replay")));
-        assert_eq!(ok.data_dir, Some(PathBuf::from("/tmp/x")));
-        assert!(parse(&["--seed"]).is_err());
-        assert!(parse(&["--seed", "x"]).is_err());
-        assert!(parse(&["--dump", "big"]).is_err());
-        assert!(parse(&["--frobnicate"]).is_err());
-    }
 
     #[test]
     fn dump_is_reproducible_for_a_seed() {

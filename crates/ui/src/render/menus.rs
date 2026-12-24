@@ -2,13 +2,11 @@
 //! history, settings, the end of a run, and the overlays.
 
 use super::{POPUP_W, button, centered, is_wide, kv, paragraph};
-use crate::app::{App, CODEX_TABS, SETTINGS_ITEMS, SettingsItem, TITLE_ITEMS, TitleItem};
+use crate::app::{App, SETTINGS_ITEMS, TITLE_ITEMS};
 use crate::input::Input;
-use crate::profile::{Profile, WALK_SPEEDS, date_string};
+use crate::profile::{Profile, date_string};
 use notsyncing_core::content::FD_SLOTS;
-use notsyncing_core::{
-    Class, Ending, FINAL_DEPTH, FdItem, Kind, PLAYER_PID, Perk, Region, RunState, Syscall,
-};
+use notsyncing_core::{Class, Ending, FINAL_DEPTH, Kind, PLAYER_PID, RunState};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Modifier;
@@ -34,13 +32,6 @@ fn logo() -> [String; 2] {
     [0, 1].map(|row| word.iter().map(|l| l[row]).collect::<Vec<_>>().join(" "))
 }
 
-/// One entry of the codex: its name, and its text if it has been met.
-struct Entry {
-    name: String,
-    glyph: Option<char>,
-    text: Option<&'static str>,
-}
-
 impl App {
     // ---- title -------------------------------------------------------------
 
@@ -55,50 +46,6 @@ impl App {
             Line::raw("You are PID 4242 on a machine going down."),
             Line::raw("Get to the network card. Get off the box."),
         ];
-        let p = &self.profile;
-        let describe = |item: TitleItem| -> String {
-            match item {
-                TitleItem::Run => format!("start a run as {}", p.class.comm()),
-                TitleItem::Daily => {
-                    if p.last_daily == Some(self.today) {
-                        format!("{} (done, practice only)", date_string(self.today))
-                    } else {
-                        format!("{}: one seed, one try", date_string(self.today))
-                    }
-                }
-                TitleItem::Class => format!(
-                    "{}  ({} of {} unlocked)",
-                    p.class.comm(),
-                    p.unlocked.len(),
-                    Class::ALL.len()
-                ),
-                TitleItem::Codex => {
-                    format!("{} of {} entries", p.codex_found(), Profile::codex_total())
-                }
-                TitleItem::History => {
-                    if p.runs == 0 {
-                        "no runs yet".to_string()
-                    } else {
-                        format!(
-                            "{} runs, {} escaped, best depth {}",
-                            p.runs, p.wins, p.best_depth
-                        )
-                    }
-                }
-                TitleItem::Settings => format!("theme: {}", p.theme.name()),
-                TitleItem::Quit => String::new(),
-            }
-        };
-        let label = |item: TitleItem| match item {
-            TitleItem::Run => "exec",
-            TitleItem::Daily => "daily",
-            TitleItem::Class => "class",
-            TitleItem::Codex => "man",
-            TitleItem::History => "history",
-            TitleItem::Settings => "settings",
-            TitleItem::Quit => "exit",
-        };
-
         let menu_w = area.width.min(58);
         let total_h = header.len() as u16 + 1 + TITLE_ITEMS.len() as u16 + 2;
         let block = centered(area, area.width, total_h);
@@ -109,12 +56,12 @@ impl App {
                 Rect::new(block.x, block.y, block.width, header.len() as u16),
                 buf,
             );
-
         let menu_x = area.x + (area.width - menu_w) / 2;
         let menu_y = block.y + header.len() as u16 + 1;
-        let rows: Vec<(&str, String)> = TITLE_ITEMS
+        let rows: Vec<(&str, String)> = self
+            .title_rows()
             .into_iter()
-            .map(|i| (label(i), describe(i)))
+            .map(|r| (r.label, r.detail))
             .collect();
         for (i, (name, about)) in rows.into_iter().enumerate() {
             let y = menu_y + i as u16;
@@ -251,48 +198,6 @@ impl App {
 
     // ---- codex -------------------------------------------------------------
 
-    fn codex_entries(&self) -> Vec<Entry> {
-        let p = &self.profile;
-        let entry = |name: &str, glyph: Option<char>, text: &'static str, found: bool| Entry {
-            name: if found {
-                name.to_string()
-            } else {
-                "???".to_string()
-            },
-            glyph: glyph.filter(|_| found),
-            text: found.then_some(text),
-        };
-        match self.codex_tab {
-            0 => Kind::CODEX
-                .into_iter()
-                .map(|k| {
-                    entry(
-                        k.name(),
-                        Some(k.glyph()),
-                        k.proto().man,
-                        p.kinds.contains(&k),
-                    )
-                })
-                .collect(),
-            1 => Syscall::ALL
-                .into_iter()
-                .map(|s| entry(s.name(), Some(s.key()), s.man(), p.syscalls.contains(&s)))
-                .collect(),
-            2 => FdItem::ALL
-                .into_iter()
-                .map(|f| entry(f.name(), None, f.man(), p.items.contains(&f)))
-                .collect(),
-            3 => Perk::ALL
-                .into_iter()
-                .map(|k| entry(k.name(), None, k.man(), p.perks.contains(&k)))
-                .collect(),
-            _ => Region::ALL
-                .into_iter()
-                .map(|r| entry(r.title(), None, r.man(), p.regions.contains(&r)))
-                .collect(),
-        }
-    }
-
     pub(super) fn render_codex(&mut self, area: Rect, buf: &mut Buffer) {
         let t = self.theme;
         let title = format!(
@@ -305,7 +210,7 @@ impl App {
         // Section tabs.
         let mut x = inner.x;
         let mut spans = Vec::new();
-        for (i, name) in CODEX_TABS.into_iter().enumerate() {
+        for (i, name) in self.codex_tabs().1.into_iter().enumerate() {
             let label = format!(" {name} ");
             let w = (label.len() as u16).min(inner.right().saturating_sub(x));
             spans.push(Span::styled(
@@ -434,23 +339,11 @@ impl App {
     pub(super) fn render_settings(&mut self, area: Rect, buf: &mut Buffer) {
         let t = self.theme;
         let inner = self.menu_frame(area, buf, "settings", "Enter change  Esc back");
-        let p = &self.profile;
-        let value = |item: SettingsItem| -> (&'static str, String) {
-            match item {
-                SettingsItem::Theme => ("theme", p.theme.name().to_string()),
-                SettingsItem::Walk => {
-                    let name = WALK_SPEEDS
-                        .iter()
-                        .find(|(ms, _)| *ms == p.walk_ms)
-                        .map_or("normal", |(_, n)| n);
-                    ("walk speed", name.to_string())
-                }
-                SettingsItem::Tips => ("tips", if p.tips_on { "on" } else { "off" }.to_string()),
-                SettingsItem::ResetTips => ("show tips again", format!("{} seen", p.tips.len())),
-                SettingsItem::Back => ("back", String::new()),
-            }
-        };
-        let rows: Vec<(&str, String)> = SETTINGS_ITEMS.into_iter().map(value).collect();
+        let rows: Vec<(&str, String)> = self
+            .settings_rows()
+            .into_iter()
+            .map(|r| (r.label, r.detail))
+            .collect();
         for (i, (label, v)) in rows.into_iter().enumerate() {
             let y = inner.y + 1 + i as u16;
             if y >= inner.bottom() {
@@ -671,9 +564,9 @@ impl App {
         let tags = self.status_tags();
         if !tags.is_empty() {
             let mut spans = vec![Span::styled(" now:", t.dim())];
-            for (text, style) in tags {
+            for tag in &tags {
                 spans.push(Span::raw(" "));
-                spans.push(Span::styled(text, style));
+                spans.push(Span::styled(tag.text.clone(), self.tag_style(tag)));
             }
             lines.push(Line::from(spans));
         }

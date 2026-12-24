@@ -30,6 +30,12 @@ pub enum Input {
         x: u16,
         y: u16,
     },
+    /// A click or tap on a cell of the map, in map coordinates. Views that
+    /// do their own layout send this instead of `TapCell`.
+    MapCell {
+        x: i32,
+        y: i32,
+    },
     /// Make a syscall.
     Sys(Syscall),
     /// Use the file descriptor in this slot (0 is fd 3).

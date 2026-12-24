@@ -6,17 +6,24 @@
 //! real terminal, a browser or Android.
 
 mod app;
+pub mod cli;
 mod input;
+mod model;
 mod profile;
 mod render;
+pub mod storage;
 mod theme;
 mod tips;
 
-pub use app::{Aim, App, AppConfig, Mode, Overlay, Panel, Screen, daily_seed};
+pub use app::{
+    Aim, App, AppConfig, Effect, EffectKind, Floater, LogLine, Mode, Overlay, Panel, Screen,
+    daily_seed,
+};
 pub use input::Input;
+pub use model::{ClassRow, CodexEntry, MenuRow, ReplayStatus, Tag};
 pub use profile::{Profile, RunRecord, date_string};
 pub use render::buffer_text;
-pub use theme::{Theme, ThemeId};
+pub use theme::{Palette, Theme, ThemeId, Tone};
 pub use tips::Tip;
 
 #[cfg(test)]

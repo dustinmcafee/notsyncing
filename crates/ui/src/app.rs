@@ -19,6 +19,7 @@ const HIT_MS: u32 = 160;
 const DISSOLVE_MS: u32 = 420;
 const SPARK_MS: u32 = 220;
 const BEAM_MS: u32 = 130;
+const FLOATER_MS: u32 = 900;
 /// Taps are ignored this long after a run ends, so a tap meant for the game
 /// does not immediately dismiss the summary.
 const END_SCREEN_GUARD_MS: u32 = 600;
@@ -135,14 +136,16 @@ pub(crate) const SETTINGS_ITEMS: [SettingsItem; 5] = [
 
 pub(crate) const CODEX_TABS: [&str; 5] = ["procs", "calls", "files", "libs", "regions"];
 
-pub(crate) struct LogLine {
+/// One line of the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
     pub stamp: String,
     pub text: String,
     pub tone: Tone,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EffectKind {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EffectKind {
     /// Something was hit here.
     Hit,
     /// This cell is being reclaimed.
@@ -153,10 +156,24 @@ pub(crate) enum EffectKind {
     Beam,
 }
 
-pub(crate) struct Effect {
+/// Something brief happening on a map cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Effect {
     pub pos: Pos,
     pub ttl_ms: u32,
+    /// How long it lasts in all, so a view can tell how far along it is.
+    pub life_ms: u32,
     pub kind: EffectKind,
+}
+
+/// A short text rising from a map cell: damage taken, memory gained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Floater {
+    pub pos: Pos,
+    pub text: String,
+    pub tone: Tone,
+    pub ttl_ms: u32,
+    pub life_ms: u32,
 }
 
 /// Where the map was last drawn, for turning a tap into a map cell.
@@ -183,6 +200,7 @@ pub struct App {
     pub(crate) mode: Mode,
     pub(crate) log: VecDeque<LogLine>,
     pub(crate) effects: Vec<Effect>,
+    pub(crate) floaters: Vec<Floater>,
     /// Remaining cells of a tap-to-walk route, next step last.
     travel: Vec<Pos>,
     travel_ms: u32,
@@ -251,6 +269,7 @@ impl App {
             mode: Mode::Normal,
             log: VecDeque::new(),
             effects: Vec::new(),
+            floaters: Vec::new(),
             travel: Vec::new(),
             travel_ms: 0,
             map_view: None,
@@ -317,7 +336,10 @@ impl App {
                 .viewer
                 .as_ref()
                 .is_some_and(|v| !v.paused && v.index < v.replay.actions.len());
-        !self.effects.is_empty() || !self.travel.is_empty() || replaying
+        !self.effects.is_empty()
+            || !self.floaters.is_empty()
+            || !self.travel.is_empty()
+            || replaying
     }
 
     /// True while a tap-to-walk route is still being followed.
@@ -455,7 +477,9 @@ impl App {
             },
             Screen::End => match input {
                 Input::Confirm | Input::Restart => self.start_run(false),
-                Input::TapCell { .. } if self.screen_ms >= END_SCREEN_GUARD_MS => {
+                Input::TapCell { .. } | Input::MapCell { .. }
+                    if self.screen_ms >= END_SCREEN_GUARD_MS =>
+                {
                     self.start_run(false)
                 }
                 Input::Quit | Input::Cancel => self.set_screen(Screen::Title),
@@ -651,7 +675,12 @@ impl App {
                     self.panel = *panel;
                 }
             }
-            Input::TapCell { x, y } => self.tap_map(x, y),
+            Input::TapCell { x, y } => {
+                if let Some(cell) = self.cell_at(x, y) {
+                    self.tap_cell(cell);
+                }
+            }
+            Input::MapCell { x, y } => self.tap_cell(Pos::new(x, y)),
             Input::Restart | Input::ForceQuit | Input::Other | Input::Pick(_) => {}
         }
     }
@@ -731,6 +760,11 @@ impl App {
                 }
                 None => self.mode = Mode::Normal,
             },
+            Input::MapCell { x, y } => {
+                let cell = Pos::new(x, y);
+                self.mode = Mode::Target { aim, cursor: cell };
+                self.fire(aim, cell);
+            }
             Input::Cancel | Input::Quit => self.mode = Mode::Normal,
             Input::Help => self.overlay = Some(Overlay::Help),
             _ => {}
@@ -756,10 +790,7 @@ impl App {
         self.panel = Panel::ALL[(at + 1) % Panel::ALL.len()];
     }
 
-    fn tap_map(&mut self, x: u16, y: u16) {
-        let Some(target) = self.cell_at(x, y) else {
-            return;
-        };
+    fn tap_cell(&mut self, target: Pos) {
         let me = self.game.player_pos();
         self.travel.clear();
 
@@ -849,6 +880,10 @@ impl App {
             e.ttl_ms = e.ttl_ms.saturating_sub(dt_ms);
         }
         self.effects.retain(|e| e.ttl_ms > 0);
+        for f in &mut self.floaters {
+            f.ttl_ms = f.ttl_ms.saturating_sub(dt_ms);
+        }
+        self.floaters.retain(|f| f.ttl_ms > 0);
 
         if self.screen == Screen::Replay && self.overlay.is_none() {
             self.replay_tick(dt_ms);
@@ -955,6 +990,7 @@ impl App {
     fn reset_run_view(&mut self) {
         self.log.clear();
         self.effects.clear();
+        self.floaters.clear();
         self.panel = Panel::Dmesg;
         self.log_tick = 0;
         self.log_seq = 0;
@@ -984,6 +1020,7 @@ impl App {
         let class = self.game.class;
         for event in &events {
             self.animate(event);
+            self.float_for(event);
             if let Some((level, text)) = event.describe(class) {
                 self.push_log(level.into(), text);
             }
@@ -1067,7 +1104,68 @@ impl App {
     }
 
     fn effect(&mut self, pos: Pos, kind: EffectKind, ttl_ms: u32) {
-        self.effects.push(Effect { pos, ttl_ms, kind });
+        self.effects.push(Effect {
+            pos,
+            ttl_ms,
+            life_ms: ttl_ms,
+            kind,
+        });
+    }
+
+    fn floater(&mut self, pos: Pos, text: String, tone: Tone) {
+        self.floaters.push(Floater {
+            pos,
+            text,
+            tone,
+            ttl_ms: FLOATER_MS,
+            life_ms: FLOATER_MS,
+        });
+    }
+
+    /// Numbers that rise from where memory was lost or gained.
+    fn float_for(&mut self, event: &Event) {
+        let me = self.game.player_pos();
+        match *event {
+            Event::Hit {
+                target_kind,
+                dmg,
+                pos,
+                ..
+            } => {
+                let tone = if target_kind == Kind::Player {
+                    Tone::Bad
+                } else {
+                    Tone::Warn
+                };
+                self.floater(pos, format!("-{dmg}M"), tone);
+            }
+            Event::Shot {
+                target_kind,
+                dmg,
+                to,
+                ..
+            } => {
+                let tone = if target_kind == Kind::Player {
+                    Tone::Bad
+                } else {
+                    Tone::Warn
+                };
+                self.floater(to, format!("-{dmg}M"), tone);
+            }
+            Event::Signalled { dmg, pos, .. } => self.floater(pos, format!("-{dmg}M"), Tone::Warn),
+            Event::Lockup { dmg } => self.floater(me, format!("-{dmg}M"), Tone::Bad),
+            Event::Caught { .. } => self.floater(me, "caught".to_string(), Tone::Good),
+            Event::Picked { pos, pages, .. } => self.floater(pos, format!("+{pages}M"), Tone::Good),
+            Event::Zeroed { gained, .. } => self.floater(me, format!("+{gained}M"), Tone::Good),
+            Event::Waited { regained, .. } if regained > 0 => {
+                self.floater(me, format!("+{regained}M"), Tone::Good);
+            }
+            Event::Madvised { dropped, .. } => self.floater(me, format!("-{dropped}M"), Tone::Info),
+            Event::SwappedOut { amount, .. } => self.floater(me, format!("-{amount}M"), Tone::Info),
+            Event::Learned { sys } => self.floater(me, sys.name().to_string(), Tone::Good),
+            Event::OomKill { pos, .. } => self.floater(pos, "OOM".to_string(), Tone::Bad),
+            _ => {}
+        }
     }
 
     // ---- tips --------------------------------------------------------------

@@ -194,6 +194,18 @@ pub enum Loot {
     Perk(Perk),
 }
 
+impl Loot {
+    /// The character that stands for this kind of loot on the map.
+    pub fn glyph(self) -> char {
+        match self {
+            Loot::Pages(_) => '+',
+            Loot::ManPage(_) => '?',
+            Loot::Fd(_) => '$',
+            Loot::Perk(_) => '~',
+        }
+    }
+}
+
 /// Quantum granted by a man page for a call you already know.
 pub const MAN_PAGE_REFUND: i32 = 4;
 

@@ -18,12 +18,7 @@ pub const BEAM: char = '*';
 pub const MARK: char = '\u{25ba}';
 
 pub fn loot_glyph(loot: Loot) -> char {
-    match loot {
-        Loot::Pages(_) => '+',
-        Loot::ManPage(_) => '?',
-        Loot::Fd(_) => '$',
-        Loot::Perk(_) => '~',
-    }
+    loot.glyph()
 }
 
 /// How a log line is coloured.
@@ -200,7 +195,84 @@ fn mono(base: (u8, u8, u8), hot: (u8, u8, u8)) -> Theme {
     }
 }
 
+/// The theme's main colours as plain RGB, for views that do not draw with
+/// terminal styles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub dim: [u8; 3],
+    pub faint: [u8; 3],
+    pub accent: [u8; 3],
+    pub good: [u8; 3],
+    pub warn: [u8; 3],
+    pub bad: [u8; 3],
+    pub violet: [u8; 3],
+    pub teal: [u8; 3],
+}
+
+fn rgb_of(colour: Color) -> [u8; 3] {
+    match colour {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [128, 128, 128],
+    }
+}
+
+impl Palette {
+    pub fn tone(&self, tone: Tone) -> [u8; 3] {
+        match tone {
+            Tone::Info => self.fg,
+            Tone::Good => self.good,
+            Tone::Warn => self.warn,
+            Tone::Bad => self.bad,
+            Tone::Kernel => self.dim,
+            Tone::Tip => self.accent,
+        }
+    }
+
+    /// The colour a kind of process is drawn in.
+    pub fn entity(&self, kind: Kind, traced: bool) -> [u8; 3] {
+        if traced {
+            return self.teal;
+        }
+        match kind {
+            Kind::Player => self.accent,
+            Kind::Child => self.teal,
+            Kind::Orphan | Kind::ForkBomb => self.good,
+            Kind::Leak | Kind::Mutex | Kind::Spinlock => self.violet,
+            Kind::WildPointer | Kind::Race | Kind::Irq => self.bad,
+            Kind::Daemon | Kind::Supervisor | Kind::Cron => self.warn,
+            Kind::Zombie => self.dim,
+            Kind::Scheduler | Kind::Watchdog | Kind::OomKiller => self.bad,
+        }
+    }
+
+    pub fn loot(&self, loot: Loot) -> [u8; 3] {
+        match loot {
+            Loot::Pages(_) => self.teal,
+            Loot::ManPage(_) => self.accent,
+            Loot::Fd(_) => self.warn,
+            Loot::Perk(_) => self.violet,
+        }
+    }
+}
+
 impl Theme {
+    pub fn palette(&self) -> Palette {
+        Palette {
+            bg: rgb_of(self.bg),
+            fg: rgb_of(self.fg),
+            dim: rgb_of(self.dim),
+            faint: rgb_of(self.faint),
+            accent: rgb_of(self.accent),
+            good: rgb_of(self.good),
+            warn: rgb_of(self.warn),
+            bad: rgb_of(self.bad),
+            violet: rgb_of(self.violet),
+            teal: rgb_of(self.teal),
+        }
+    }
+
     pub fn fg(&self, colour: Color) -> Style {
         Style::new().fg(colour).bg(self.bg)
     }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ui", "crates/term"]
+members = ["crates/core", "crates/ui", "crates/term", "crates/render", "crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,12 +12,18 @@ repository = "https://github.com/dustinmcafee/notsyncing"
 [workspace.dependencies]
 notsyncing-core = { path = "crates/core" }
 notsyncing-ui = { path = "crates/ui" }
+notsyncing-render = { path = "crates/render" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ratatui = { version = "0.30", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Dependencies are optimised even in debug builds: the rasteriser is far too
+# slow otherwise, and they are compiled only once.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

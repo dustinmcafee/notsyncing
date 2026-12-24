@@ -4,8 +4,8 @@ use super::{gauge, is_wide, put};
 use crate::app::{Aim, App, EffectKind, MapView, Mode, Panel, REPLAY_SPEEDS, Screen};
 use crate::input::Input;
 use crate::theme;
-use notsyncing_core::content::{CPU_MAX, FD_SLOTS, KSWAPD_ON};
-use notsyncing_core::{Entity, FINAL_DEPTH, Pos, Tile};
+use notsyncing_core::content::{CPU_MAX, FD_SLOTS};
+use notsyncing_core::{FINAL_DEPTH, Pos, Tile};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -77,52 +77,33 @@ impl App {
             return Line::styled(" c status  ? help ", t.dim());
         }
         let mut spans = vec![Span::styled(" ", t.border())];
-        for (text, style) in tags {
-            spans.push(Span::styled(text, style));
+        for tag in &tags {
+            spans.push(Span::styled(tag.text.clone(), self.tag_style(tag)));
             spans.push(Span::styled(" ", t.border()));
         }
         Line::from(spans)
     }
 
-    /// Short labels for everything currently affecting the player.
-    pub(super) fn status_tags(&self) -> Vec<(String, Style)> {
+    pub(super) fn tag_style(&self, tag: &crate::model::Tag) -> Style {
         let t = &self.theme;
-        let g = &self.game;
-        let mut tags = Vec::new();
-        if g.deadlocked() {
-            tags.push(("DEADLOCK".to_string(), t.alarm()));
+        if tag.alarm {
+            t.alarm()
+        } else {
+            t.tone(tag.tone).add_modifier(Modifier::BOLD)
         }
-        if g.spinning() {
-            tags.push((
-                "SPINNING".to_string(),
-                t.fg(t.bad).add_modifier(Modifier::BOLD),
-            ));
-        }
-        if g.slow > 0 {
-            tags.push((format!("reniced {}t", g.slow), t.fg(t.bad)));
-        }
-        if g.boost > 0 {
-            tags.push((format!("nice {}t", g.boost), t.fg(t.good)));
-        }
-        if g.handlers > 0 {
-            tags.push((format!("handlers {}", g.handlers), t.fg(t.good)));
-        }
-        if g.sigkill > 0 {
-            tags.push((format!("kill -9 x{}", g.sigkill), t.fg(t.warn)));
-        }
-        if g.swapped > 0 {
-            tags.push((format!("swap {}M", g.swapped), t.fg(t.teal)));
-        }
-        if !g.dead_children.is_empty() {
-            tags.push((format!("defunct {}", g.dead_children.len()), t.fg(t.warn)));
-        }
-        if g.still > 0
-            && g.boss()
-                .is_some_and(|b| b.awake && b.kind == notsyncing_core::Kind::Watchdog)
-        {
-            tags.push((format!("still {}", g.still), t.fg(t.bad)));
-        }
-        tags
+    }
+
+    /// The OOM note, styled by how urgent it is.
+    fn oom_span(&self) -> Option<Span<'static>> {
+        let t = &self.theme;
+        let (text, hunting, you) = self.oom_note()?;
+        let style = match (hunting, you) {
+            (true, true) => t.alarm(),
+            (true, false) => t.fg(t.warn).add_modifier(Modifier::BOLD),
+            (false, true) => t.fg(t.bad),
+            (false, false) => t.dim(),
+        };
+        Some(Span::styled(text, style))
     }
 
     fn render_play_wide(&mut self, area: Rect, buf: &mut Buffer) {
@@ -213,7 +194,7 @@ impl App {
             ));
         }
         spans.push(Span::styled(format!(" C{}", g.cpu), t.accent()));
-        if let Some(note) = self.oom_note() {
+        if let Some(note) = self.oom_span() {
             spans.push(Span::raw(" "));
             spans.push(note);
         } else {
@@ -229,9 +210,9 @@ impl App {
                     t.dim(),
                 ));
             }
-            for (text, style) in tags {
+            for tag in &tags {
                 spans.push(Span::raw(" "));
-                spans.push(Span::styled(text, style));
+                spans.push(Span::styled(tag.text.clone(), self.tag_style(tag)));
             }
         }
         Paragraph::new(Line::from(spans))
@@ -426,54 +407,6 @@ impl App {
         (ch, style)
     }
 
-    pub(super) fn uptime(&self) -> String {
-        let t = self.game.tick;
-        format!("{:02}:{:02}", t / 60, t % 60)
-    }
-
-    fn who(&self, e: &Entity) -> String {
-        if e.is_player() {
-            "you".to_string()
-        } else {
-            format!("{}[{}]", self.game.comm(e), e.pid)
-        }
-    }
-
-    /// Who the OOM killer is after, or would be. `None` while memory is
-    /// plentiful and there is nothing worth saying.
-    fn oom_note(&self) -> Option<Span<'static>> {
-        let t = &self.theme;
-        let g = &self.game;
-        if !g.rules.pressure {
-            return None;
-        }
-        let target = g.oom_target()?;
-        let hunting = g.oom_killer().is_some();
-        if !hunting && g.pressure() < KSWAPD_ON {
-            return None;
-        }
-        let text = if hunting {
-            format!("K hunting {}", self.who(target))
-        } else {
-            format!("oom> {}", self.who(target))
-        };
-        let style = match (hunting, target.is_player()) {
-            (true, true) => t.alarm(),
-            (true, false) => t.fg(t.warn).add_modifier(Modifier::BOLD),
-            (false, true) => t.fg(t.bad),
-            (false, false) => t.dim(),
-        };
-        Some(Span::styled(text, style))
-    }
-
-    /// Processes in view. The OOM killer first, then highest OOM score.
-    fn top_rows(&self) -> Vec<&Entity> {
-        let g = &self.game;
-        let mut rows: Vec<&Entity> = g.visible_entities().collect();
-        rows.sort_by_key(|e| (!e.is_kernel(), std::cmp::Reverse(g.oom_score(e)), e.pid));
-        rows
-    }
-
     /// The summary header plus the process table, as `top` lays it out.
     fn top_lines(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let t = &self.theme;
@@ -534,7 +467,7 @@ impl App {
                 w,
             ));
         }
-        lines.push(match self.oom_note() {
+        lines.push(match self.oom_span() {
             Some(note) => Line::from(note),
             None => Line::styled(format!("Tasks: {} in view", self.top_rows().len()), t.dim()),
         });
