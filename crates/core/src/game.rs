@@ -1,8 +1,12 @@
 //! The run: all mutable state, and the one function that advances it.
 
-use crate::ai;
-use crate::content::{self, FINAL_DEPTH, Kind, Region};
-use crate::entity::{Entity, PLAYER_PID, Pickup, Pid};
+use crate::ai::{self, Flows};
+use crate::content::{
+    self, CPU_MAX, CPU_REGEN_PERIOD, Errno, FINAL_DEPTH, FLOOR_RAM, FORK_MIN_RSS, KILL_DAMAGE,
+    KSWAPD_ON, Kind, MADVISE_MIN_RSS, MAX_CHILDREN, MMAP_WALL_COST, OOM_ON, PRESSURE_CRITICAL,
+    Region, Syscall,
+};
+use crate::entity::{Entity, OOM_KILLER_PID, PLAYER_PID, Pickup, Pid};
 use crate::event::Event;
 use crate::fov;
 use crate::grid::{Dir, Pos};
@@ -24,6 +28,13 @@ const SAFE_SPAWN_DISTANCE: u16 = 10;
 /// Hard cap on scheduler iterations per step, as a guard against a bug
 /// turning into a hang.
 const MAX_SCHED_ITERATIONS: usize = 100_000;
+/// Reclaiming the map can relieve at most this much memory per floor.
+const RECLAIM_CREDIT_MB: i32 = 40;
+/// A pressure stage is only left once pressure is this far below its
+/// threshold, so the log does not flap around a boundary.
+const STAGE_HYSTERESIS: i32 = 50;
+/// The OOM killer appears this far from its first target.
+const OOM_SPAWN_RING: std::ops::RangeInclusive<i32> = 10..=14;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Action {
@@ -31,6 +42,12 @@ pub enum Action {
     Wait,
     /// Take the exit. Only valid while standing on it.
     Descend,
+    Fork,
+    /// Signal the process standing on this cell.
+    Kill(Pos),
+    /// Turn this void or wall cell into floor.
+    Mmap(Pos),
+    Madvise,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -40,17 +57,38 @@ pub enum RunState {
     Won,
 }
 
+/// Switches for whole mechanics, for tutorials and tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Rules {
+    /// Memory pressure, kswapd and the OOM killer.
+    pub pressure: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { pressure: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
+    /// Actions the player has taken that cost time.
+    pub turns: u32,
     pub kills: u32,
     pub peak_rss: i32,
     pub pages_mapped: i32,
     pub damage_taken: i32,
+    pub syscalls: u32,
+    /// Cells lost to kswapd.
+    pub reclaimed: u32,
+    /// Processes the OOM killer took instead of you.
+    pub oom_kills: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Game {
     pub seed: u64,
+    pub rules: Rules,
     pub(crate) rng: Rng,
     pub depth: u32,
     pub region: Region,
@@ -63,6 +101,13 @@ pub struct Game {
     /// World ticks elapsed. One tick is one nice-0 action.
     pub tick: u32,
     timer_vruntime: u64,
+    /// CPU quantum available for syscalls.
+    pub cpu: i32,
+    /// Memory held by the kernel itself, in quarter-megabytes. Grows every
+    /// tick; shrinks when kswapd reclaims a cell.
+    kmem_q: i32,
+    kmem_floor_q: i32,
+    pressure_stage: u8,
     pub state: RunState,
     pub stats: Stats,
 }
@@ -84,11 +129,16 @@ fn floor_rng(seed: u64, depth: u32, stream: u64) -> Rng {
 
 impl Game {
     pub fn new(seed: u64) -> Self {
+        Self::with_rules(seed, Rules::default())
+    }
+
+    pub fn with_rules(seed: u64, rules: Rules) -> Self {
         let region = Region::for_depth(1);
         let map = mapgen::generate(region, &mut floor_rng(seed, 1, 0));
         let player = Entity::spawn(PLAYER_PID, Kind::Player, map.entry, 0);
         let mut game = Game {
             seed,
+            rules,
             rng: Rng::new(seed),
             depth: 1,
             region,
@@ -103,9 +153,14 @@ impl Game {
             next_pid: PLAYER_PID + 1,
             tick: 0,
             timer_vruntime: TICK,
+            cpu: CPU_MAX,
+            kmem_q: 0,
+            kmem_floor_q: 0,
+            pressure_stage: 0,
             state: RunState::Playing,
         };
         game.populate();
+        game.reset_pressure();
         game.update_fov();
         game
     }
@@ -147,13 +202,22 @@ impl Game {
         self.map.tiles.get(self.player_pos()) == Some(&Tile::Exit)
     }
 
-    /// Entities standing in the player's field of view, the player included.
+    /// Entities the player can see, the player included. The OOM killer is
+    /// always known, wherever it is.
     pub fn visible_entities(&self) -> impl Iterator<Item = &Entity> {
-        self.entities.iter().filter(|e| self.map.is_visible(e.pos))
+        self.entities
+            .iter()
+            .filter(|e| e.is_kernel() || self.map.is_visible(e.pos))
     }
 
     pub fn hostile_visible(&self) -> bool {
-        self.visible_entities().any(|e| !e.is_player())
+        self.entities
+            .iter()
+            .any(|e| e.is_hostile() && self.map.is_visible(e.pos))
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = &Entity> {
+        self.entities.iter().filter(|e| e.kind == Kind::Child)
     }
 
     /// The fake memory address of a cell, for flavour.
@@ -164,11 +228,201 @@ impl Game {
             .wrapping_add(page.wrapping_mul(0x1000))
     }
 
+    // ---- memory ----------------------------------------------------------
+
+    /// Memory in use on this floor, in megabytes: every process's resident
+    /// memory plus what the kernel holds.
+    pub fn mem_used(&self) -> i32 {
+        let procs: i32 = self.process_rss();
+        (procs + self.kmem_q.div_euclid(4)).max(0)
+    }
+
+    fn process_rss(&self) -> i32 {
+        self.entities
+            .iter()
+            .filter(|e| !e.is_kernel())
+            .map(|e| e.rss.max(0))
+            .sum()
+    }
+
+    /// Memory pressure in permille of the floor's RAM.
+    pub fn pressure(&self) -> i32 {
+        if !self.rules.pressure {
+            return 0;
+        }
+        (self.mem_used() * 1000 / FLOOR_RAM).clamp(0, 1000)
+    }
+
+    /// Who the OOM killer would take right now: the highest score, and on a
+    /// tie the newest process.
+    pub fn oom_target(&self) -> Option<&Entity> {
+        self.entities
+            .iter()
+            .filter_map(|e| e.oom_score().map(|s| (s, e)))
+            .max_by_key(|(score, e)| (*score, e.pid))
+            .map(|(_, e)| e)
+    }
+
+    pub fn oom_killer(&self) -> Option<&Entity> {
+        self.entity(OOM_KILLER_PID)
+    }
+
+    // ---- syscalls --------------------------------------------------------
+
+    /// Whether the player could make this syscall right now, and what it
+    /// would cost in CPU quantum.
+    pub fn check(&self, sys: Syscall, target: Option<Pos>) -> Result<i32, Errno> {
+        let me = self.player();
+        let cost = match sys {
+            Syscall::Fork => {
+                if self.children().count() >= MAX_CHILDREN {
+                    return Err(Errno::Eagain);
+                }
+                if me.rss < FORK_MIN_RSS {
+                    return Err(Errno::Enomem);
+                }
+                if self.free_neighbour(me.pos).is_none() {
+                    return Err(Errno::Enospc);
+                }
+                sys.cost()
+            }
+            Syscall::Kill => {
+                let pos = target.ok_or(Errno::Einval)?;
+                let victim = self.entity_at(pos).ok_or(Errno::Esrch)?;
+                if victim.is_kernel() {
+                    return Err(Errno::Eperm);
+                }
+                if victim.is_player() {
+                    return Err(Errno::Einval);
+                }
+                if !self.map.is_visible(pos) || me.pos.cheb(pos) > sys.range() {
+                    return Err(Errno::Esrch);
+                }
+                sys.cost()
+            }
+            Syscall::Mmap => {
+                let pos = target.ok_or(Errno::Einval)?;
+                let interior =
+                    pos.x > 0 && pos.y > 0 && pos.x < self.map.w() - 1 && pos.y < self.map.h() - 1;
+                if !interior || me.pos.cheb(pos) > sys.range() || self.entity_at(pos).is_some() {
+                    return Err(Errno::Einval);
+                }
+                match self.map.tiles[pos] {
+                    Tile::Void => sys.cost(),
+                    Tile::Wall => MMAP_WALL_COST,
+                    Tile::Floor | Tile::Exit => return Err(Errno::Einval),
+                }
+            }
+            Syscall::Madvise => {
+                if me.rss < MADVISE_MIN_RSS {
+                    return Err(Errno::Enomem);
+                }
+                sys.cost()
+            }
+        };
+        if self.cpu < cost {
+            return Err(Errno::Eagain);
+        }
+        Ok(cost)
+    }
+
+    /// Cells that are a sensible target for `sys`, nearest first. A cell
+    /// still counts if the only obstacle is not having the CPU for it.
+    pub fn targets(&self, sys: Syscall) -> Vec<Pos> {
+        if !sys.targeted() {
+            return Vec::new();
+        }
+        let me = self.player_pos();
+        let r = sys.range();
+        let mut cells: Vec<Pos> = (-r..=r)
+            .flat_map(|dy| (-r..=r).map(move |dx| Pos::new(me.x + dx, me.y + dy)))
+            .filter(|p| self.map.in_bounds(*p))
+            .filter(|p| !matches!(self.check(sys, Some(*p)), Err(e) if e != Errno::Eagain))
+            .collect();
+        cells.sort_by_key(|p| (me.dist2(*p), p.y, p.x));
+        cells
+    }
+
+    fn free_neighbour(&self, pos: Pos) -> Option<Pos> {
+        Dir::ALL
+            .into_iter()
+            .map(|d| pos.step(d))
+            .find(|p| self.map.passable(*p) && self.entity_at(*p).is_none())
+    }
+
+    fn syscall(&mut self, sys: Syscall, target: Option<Pos>, ev: &mut Vec<Event>) -> Option<u32> {
+        let cost = match self.check(sys, target) {
+            Ok(cost) => cost,
+            Err(errno) => {
+                ev.push(Event::Errno { sys, errno });
+                return None;
+            }
+        };
+        self.cpu -= cost;
+        self.stats.syscalls += 1;
+        let pid = self.player;
+        match (sys, target) {
+            (Syscall::Fork, _) => {
+                let pos = self.free_neighbour(self.player_pos())?;
+                let me = self.entity_mut(pid)?;
+                let give = me.rss / 4;
+                me.rss -= give;
+                let now = me.vruntime;
+                self.next_pid += 1 + self.rng.below(7);
+                let mut child = Entity::spawn(self.next_pid, Kind::Child, pos, now);
+                child.ppid = pid;
+                child.rss = give;
+                child.rss_max = give;
+                ev.push(Event::Forked {
+                    child: child.pid,
+                    pos,
+                    rss: give,
+                });
+                self.entities.push(child);
+            }
+            (Syscall::Kill, Some(pos)) => {
+                let victim = self.entity_at(pos)?;
+                let (target, target_kind) = (victim.pid, victim.kind);
+                let dmg = self.rng.range(KILL_DAMAGE.0, KILL_DAMAGE.1);
+                ev.push(Event::Signalled {
+                    target,
+                    target_kind,
+                    dmg,
+                    pos,
+                });
+                self.damage(target, dmg, pid, Kind::Player, ev);
+            }
+            (Syscall::Mmap, Some(pos)) => {
+                let was_wall = self.map.tiles[pos] == Tile::Wall;
+                self.map.tiles[pos] = Tile::Floor;
+                self.map.seen[pos] = true;
+                self.map.last_used[pos] = self.tick;
+                // A freshly mapped page is memory in use.
+                self.kmem_q += 1;
+                let addr = self.addr(pos);
+                ev.push(Event::Mapped {
+                    pos,
+                    addr,
+                    was_wall,
+                });
+            }
+            (Syscall::Madvise, _) => {
+                let me = self.entity_mut(pid)?;
+                let dropped = (me.rss / 4).max(4).min(me.rss - 1);
+                me.rss -= dropped;
+                let rss = me.rss;
+                ev.push(Event::Madvised { dropped, rss });
+            }
+            (Syscall::Kill | Syscall::Mmap, None) => return None,
+        }
+        Some(ACTION_COST)
+    }
+
     // ---- the step --------------------------------------------------------
 
     /// Applies the player's action, then runs every other process until it
     /// is the player's turn again. An action that is not possible (walking
-    /// into a wall, descending away from the exit) costs no time.
+    /// into a wall, a refused syscall) costs no time.
     pub fn step(&mut self, action: Action) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.is_over() {
@@ -177,6 +431,7 @@ impl Game {
         let Some(cost) = self.player_act(action, &mut ev) else {
             return ev;
         };
+        self.stats.turns += 1;
         self.charge(self.player, cost);
         self.update_fov();
         self.run_others(&mut ev);
@@ -188,23 +443,42 @@ impl Game {
 
     fn player_act(&mut self, action: Action, ev: &mut Vec<Event>) -> Option<u32> {
         let from = self.player_pos();
+        let pid = self.player;
         match action {
             Action::Wait => Some(ACTION_COST),
             Action::Move(dir) => {
                 let to = from.step(dir);
-                if let Some(target) = self.entity_at(to).map(|e| e.pid) {
-                    self.attack(self.player, target, ev);
-                    Some(ACTION_COST)
-                } else if self.map.passable(to) {
-                    let pid = self.player;
-                    self.entity_mut(pid)?.pos = to;
-                    ev.push(Event::Moved { pid, from, to });
-                    self.collect_pickup(to, ev);
-                    Some(ACTION_COST)
-                } else {
-                    ev.push(Event::Bump { pos: to });
-                    None
+                match self.entity_at(to).map(|e| (e.pid, e.faction())) {
+                    Some((target, content::Faction::Hostile)) => {
+                        self.attack(pid, target, ev);
+                    }
+                    Some((ally, content::Faction::Ally)) => {
+                        // Change places with your own fork.
+                        self.entity_mut(ally)?.pos = from;
+                        self.entity_mut(pid)?.pos = to;
+                        ev.push(Event::Moved { pid, from, to });
+                        ev.push(Event::Moved {
+                            pid: ally,
+                            from: to,
+                            to: from,
+                        });
+                        self.collect_pickup(to, ev);
+                    }
+                    Some(_) => {
+                        ev.push(Event::Bump { pos: to });
+                        return None;
+                    }
+                    None if self.map.passable(to) => {
+                        self.entity_mut(pid)?.pos = to;
+                        ev.push(Event::Moved { pid, from, to });
+                        self.collect_pickup(to, ev);
+                    }
+                    None => {
+                        ev.push(Event::Bump { pos: to });
+                        return None;
+                    }
                 }
+                Some(ACTION_COST)
             }
             Action::Descend => {
                 if !self.on_exit() {
@@ -222,14 +496,25 @@ impl Game {
                 }
                 Some(ACTION_COST)
             }
+            Action::Fork => self.syscall(Syscall::Fork, None, ev),
+            Action::Kill(pos) => self.syscall(Syscall::Kill, Some(pos), ev),
+            Action::Mmap(pos) => self.syscall(Syscall::Mmap, Some(pos), ev),
+            Action::Madvise => self.syscall(Syscall::Madvise, None, ev),
         }
     }
 
     fn run_others(&mut self, ev: &mut Vec<Event>) {
-        let player_pos = self.player_pos();
-        let flow = path::flow_map(self.map.w(), self.map.h(), &[player_pos], |p| {
-            self.map.passable(p)
-        });
+        let (w, h) = (self.map.w(), self.map.h());
+        let friends: Vec<Pos> = self
+            .entities
+            .iter()
+            .filter(|e| e.is_friend())
+            .map(|e| e.pos)
+            .collect();
+        let flows = Flows {
+            friends: path::flow_map(w, h, &friends, |p| self.map.passable(p)),
+            player: path::flow_map(w, h, &[self.player_pos()], |p| self.map.passable(p)),
+        };
         for _ in 0..MAX_SCHED_ITERATIONS {
             if self.is_over() {
                 return;
@@ -241,7 +526,7 @@ impl Game {
                 }
                 Actor::Entity(pid) if pid == self.player => return,
                 Actor::Entity(pid) => {
-                    let cost = ai::act(self, pid, &flow, ev);
+                    let cost = ai::act(self, pid, &flows, ev);
                     self.charge(pid, cost);
                 }
             }
@@ -250,7 +535,7 @@ impl Game {
     }
 
     /// Lowest virtual runtime goes next. On a tie the timer goes first, then
-    /// the lowest pid, which puts the player ahead of anything spawned later.
+    /// the lowest pid.
     fn next_actor(&self) -> Actor {
         let mut best_key = (self.timer_vruntime, 0);
         let mut best = Actor::Timer;
@@ -270,8 +555,136 @@ impl Game {
         }
     }
 
-    fn world_tick(&mut self, _ev: &mut Vec<Event>) {
+    fn world_tick(&mut self, ev: &mut Vec<Event>) {
         self.tick += 1;
+        if self.tick.is_multiple_of(CPU_REGEN_PERIOD) {
+            self.cpu = (self.cpu + 1).min(CPU_MAX);
+        }
+        if !self.rules.pressure {
+            return;
+        }
+        self.kmem_q += content::kernel_leak_rate(self.depth);
+        let wanted = content::reclaim_rate(self.pressure());
+        if wanted > 0 {
+            self.reclaim(wanted, ev);
+        }
+
+        let permille = self.pressure();
+        let stage = Self::stage_for(permille);
+        if stage > self.pressure_stage {
+            self.pressure_stage = stage;
+            ev.push(Event::Pressure { permille, stage });
+        } else if Self::stage_for(permille + STAGE_HYSTERESIS) < self.pressure_stage {
+            self.pressure_stage = stage;
+        }
+
+        if permille >= OOM_ON && self.oom_killer().is_none() {
+            self.invoke_oom(ev);
+        }
+    }
+
+    fn stage_for(permille: i32) -> u8 {
+        if permille >= PRESSURE_CRITICAL {
+            2
+        } else if permille >= KSWAPD_ON {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// kswapd: evicts up to `wanted` cells, least recently seen first. Only
+    /// floor the player has seen, is not looking at, and nobody is standing
+    /// on can go. Unexplored cells were never faulted in, so there is
+    /// nothing there to reclaim.
+    fn reclaim(&mut self, wanted: usize, ev: &mut Vec<Event>) {
+        let mut candidates: Vec<(u32, i32, i32)> = self
+            .map
+            .tiles
+            .positions()
+            .filter(|&p| {
+                self.map.tiles[p] == Tile::Floor
+                    && self.map.seen[p]
+                    && !self.map.visible[p]
+                    && self.entity_at(p).is_none()
+            })
+            .map(|p| (self.map.last_used[p], p.y, p.x))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable();
+        candidates.truncate(wanted);
+        let cells: Vec<Pos> = candidates.iter().map(|&(_, y, x)| Pos::new(x, y)).collect();
+        for &p in &cells {
+            self.map.tiles[p] = Tile::Void;
+            self.kmem_q = (self.kmem_q - 1).max(self.kmem_floor_q);
+        }
+        self.pickups.retain(|k| !cells.contains(&k.pos));
+        self.stats.reclaimed += cells.len() as u32;
+        ev.push(Event::Reclaimed { cells });
+    }
+
+    fn invoke_oom(&mut self, ev: &mut Vec<Event>) {
+        let Some(target) = self.oom_target() else {
+            return;
+        };
+        let (target_pid, target_kind, target_pos) = (target.pid, target.kind, target.pos);
+        let score = target.oom_score().unwrap_or(0);
+
+        let free = |p: &Pos| self.entity_at(*p).is_none();
+        let mut ring: Vec<Pos> = self
+            .map
+            .tiles
+            .positions()
+            .filter(|p| OOM_SPAWN_RING.contains(&p.cheb(target_pos)) && free(p))
+            .collect();
+        if ring.is_empty() {
+            // A tiny map: take the furthest free cell instead.
+            let far = self
+                .map
+                .tiles
+                .positions()
+                .filter(free)
+                .max_by_key(|p| (p.cheb(target_pos), p.y, p.x));
+            ring.extend(far);
+        }
+        let Some(&pos) = self.rng.pick(&ring) else {
+            return;
+        };
+        let killer = Entity::spawn(OOM_KILLER_PID, Kind::OomKiller, pos, self.timer_vruntime);
+        self.entities.push(killer);
+        ev.push(Event::OomInvoked {
+            target: target_pid,
+            target_kind,
+            score,
+            pos,
+        });
+    }
+
+    /// The OOM killer reaches its target. There is no saving throw.
+    pub(crate) fn oom_kill(&mut self, victim: Pid, ev: &mut Vec<Event>) {
+        if victim == self.player {
+            self.state = RunState::Dead {
+                by: Kind::OomKiller,
+            };
+            ev.push(Event::PlayerDied {
+                by: Kind::OomKiller,
+                by_pid: OOM_KILLER_PID,
+            });
+            return;
+        }
+        let Some(v) = self.entity(victim) else { return };
+        let (kind, rss, pos) = (v.kind, v.rss, v.pos);
+        // Its memory goes straight back to the system: nothing is dropped.
+        self.entities.retain(|e| e.pid != victim);
+        self.stats.oom_kills += 1;
+        ev.push(Event::OomKill {
+            pid: victim,
+            kind,
+            rss,
+            pos,
+        });
     }
 
     // ---- combat and items ------------------------------------------------
@@ -282,13 +695,12 @@ impl Game {
         };
         let attacker_kind = a.kind;
         let (lo, hi) = a.kind.proto().atk;
-        let dmg = self.rng.range(lo, hi);
-
-        let Some(t) = self.entity_mut(target) else {
+        let Some(t) = self.entity(target) else { return };
+        if t.is_kernel() {
             return;
-        };
-        t.rss -= dmg;
-        let (target_kind, pos, rss_max, dead) = (t.kind, t.pos, t.rss_max, t.rss <= 0);
+        }
+        let (target_kind, pos) = (t.kind, t.pos);
+        let dmg = self.rng.range(lo, hi);
         ev.push(Event::Hit {
             attacker,
             attacker_kind,
@@ -297,19 +709,29 @@ impl Game {
             dmg,
             pos,
         });
+        self.damage(target, dmg, attacker, attacker_kind, ev);
+    }
+
+    fn damage(&mut self, target: Pid, dmg: i32, by: Pid, by_kind: Kind, ev: &mut Vec<Event>) {
+        let Some(t) = self.entity_mut(target) else {
+            return;
+        };
+        t.rss -= dmg;
+        t.awake = true;
+        let (kind, pos, rss_max, dead) = (t.kind, t.pos, t.rss_max, t.rss <= 0);
 
         if target == self.player {
             self.stats.damage_taken += dmg;
             if dead {
-                self.state = RunState::Dead { by: attacker_kind };
+                self.state = RunState::Dead { by: by_kind };
                 ev.push(Event::PlayerDied {
-                    by: attacker_kind,
-                    by_pid: attacker,
+                    by: by_kind,
+                    by_pid: by,
                 });
             }
         } else if dead {
             self.entities.retain(|e| e.pid != target);
-            if attacker == self.player {
+            if kind.faction() == content::Faction::Hostile {
                 self.stats.kills += 1;
             }
             // A dead process's memory goes back to the free list.
@@ -317,7 +739,7 @@ impl Game {
             self.drop_pages(pos, freed);
             ev.push(Event::Died {
                 pid: target,
-                kind: target_kind,
+                kind,
                 pos,
                 freed,
             });
@@ -325,6 +747,9 @@ impl Game {
     }
 
     fn drop_pages(&mut self, pos: Pos, pages: i32) {
+        if !self.map.passable(pos) {
+            return;
+        }
         match self.pickups.iter_mut().find(|p| p.pos == pos) {
             Some(existing) => existing.pages += pages,
             None => self.pickups.push(Pickup { pos, pages }),
@@ -365,6 +790,7 @@ impl Game {
         self.region = Region::for_depth(depth);
         self.map = mapgen::generate(self.region, &mut floor_rng(self.seed, depth, 0));
         let pid = self.player;
+        // Forks, hostiles and the OOM killer all stay behind.
         self.entities.retain(|e| e.pid == pid);
         self.pickups.clear();
         let entry = self.map.entry;
@@ -372,7 +798,17 @@ impl Game {
             p.pos = entry;
         }
         self.populate();
+        self.reset_pressure();
         self.update_fov();
+    }
+
+    /// Sets the kernel's share so that the floor starts at its intended
+    /// pressure whatever the processes on it happen to weigh.
+    fn reset_pressure(&mut self) {
+        let target_mb = content::start_pressure(self.depth) * FLOOR_RAM / 1000;
+        self.kmem_q = (target_mb - self.process_rss()) * 4;
+        self.kmem_floor_q = self.kmem_q - RECLAIM_CREDIT_MB * 4;
+        self.pressure_stage = 0;
     }
 
     /// Places this floor's hostiles and free pages.
@@ -445,6 +881,7 @@ impl Game {
     pub fn state_hash(&self) -> u64 {
         let mut h = Fnv::new();
         h.u64(self.seed);
+        h.u64(u64::from(self.rules.pressure));
         for s in self.rng.state() {
             h.u64(s);
         }
@@ -452,6 +889,10 @@ impl Game {
         h.u64(u64::from(self.tick));
         h.u64(self.timer_vruntime);
         h.u64(u64::from(self.next_pid));
+        h.i64(i64::from(self.cpu));
+        h.i64(i64::from(self.kmem_q));
+        h.i64(i64::from(self.kmem_floor_q));
+        h.u64(u64::from(self.pressure_stage));
         h.u64(match self.state {
             RunState::Playing => 0,
             RunState::Dead { by } => 1 + by as u64,
@@ -474,6 +915,7 @@ impl Game {
             h.i64(i64::from(e.nice));
             h.u64(e.vruntime);
             h.u64(u64::from(e.awake));
+            h.u64(u64::from(e.age));
         }
         for p in &self.pickups {
             h.i64(i64::from(p.pos.x));
@@ -508,304 +950,4 @@ impl Fnv {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::content::LEAK_CAP;
-
-    /// Checks everything that must hold after any step.
-    fn check_invariants(g: &Game) {
-        let player_count = g.entities.iter().filter(|e| e.is_player()).count();
-        assert_eq!(player_count, 1);
-        for (i, e) in g.entities.iter().enumerate() {
-            assert!(g.map.passable(e.pos), "{} stands on a solid cell", e.comm());
-            assert!(e.rss <= e.rss_max);
-            assert!(e.rss > 0 || (e.is_player() && g.is_over()));
-            if e.kind == Kind::Leak {
-                assert!(e.rss_max <= LEAK_CAP);
-            }
-            for other in &g.entities[i + 1..] {
-                assert_ne!(e.pos, other.pos, "two entities share a cell");
-                assert_ne!(e.pid, other.pid, "duplicate pid");
-            }
-        }
-        for p in &g.pickups {
-            assert!(g.map.passable(p.pos));
-            assert!(p.pages > 0);
-        }
-        if !g.is_over() {
-            // It is the player's turn: nobody is behind them in virtual time.
-            let me = g.player();
-            for e in &g.entities {
-                assert!((me.vruntime, me.pid) <= (e.vruntime, e.pid));
-            }
-            assert!(g.timer_vruntime > me.vruntime);
-            assert!(g.map.is_visible(me.pos));
-        }
-    }
-
-    /// A game whose player cannot realistically be killed, for tests that
-    /// need to reach a particular situation.
-    fn sturdy_game(seed: u64) -> Game {
-        let mut g = Game::new(seed);
-        let pid = g.player;
-        let p = g.entity_mut(pid).unwrap();
-        p.rss = 100_000;
-        p.rss_max = 100_000;
-        g
-    }
-
-    fn random_action(rng: &mut Rng) -> Action {
-        match rng.below(12) {
-            0 => Action::Wait,
-            1 => Action::Descend,
-            _ => Action::Move(Dir::ALL[rng.below(8) as usize]),
-        }
-    }
-
-    /// An action that makes progress: fight what is adjacent, otherwise walk
-    /// to the exit and take it.
-    fn sensible_action(g: &Game) -> Action {
-        let me = g.player_pos();
-        if let Some(foe) = g
-            .entities
-            .iter()
-            .find(|e| !e.is_player() && e.pos.cheb(me) == 1)
-        {
-            return Action::Move(me.dir_to(foe.pos).unwrap());
-        }
-        if g.on_exit() {
-            return Action::Descend;
-        }
-        let flow = path::flow_map(g.map.w(), g.map.h(), &[g.map.exit], |p| g.map.passable(p));
-        match path::downhill(&flow, me, |p| g.entity_at(p).is_none()) {
-            Some(next) => Action::Move(me.dir_to(next).unwrap()),
-            None => Action::Wait,
-        }
-    }
-
-    #[test]
-    fn new_game_is_sane() {
-        let g = Game::new(1);
-        check_invariants(&g);
-        assert_eq!(g.player_pos(), g.map.entry);
-        assert_eq!(g.entities.len(), 1 + content::spawn_count(1));
-        assert!(!g.pickups.is_empty());
-        assert!(g.entities.iter().all(|e| e.is_player() || !e.awake));
-    }
-
-    #[test]
-    fn same_seed_and_actions_give_same_state() {
-        let mut inputs = Rng::new(99);
-        let actions: Vec<Action> = (0..600).map(|_| random_action(&mut inputs)).collect();
-        let run = |seed: u64| {
-            let mut g = Game::new(seed);
-            let mut events = Vec::new();
-            for a in &actions {
-                events.extend(g.step(*a));
-            }
-            (g.state_hash(), events, g)
-        };
-        let (h1, e1, g1) = run(5);
-        let (h2, e2, g2) = run(5);
-        assert_eq!(h1, h2);
-        assert_eq!(e1, e2);
-        assert_eq!(g1, g2);
-        let (h3, _, _) = run(6);
-        assert_ne!(h1, h3);
-    }
-
-    #[test]
-    fn floors_do_not_depend_on_earlier_play() {
-        // Two different routes to depth 2 must find the same floor there.
-        let reach_depth_2 = |dawdle: u32| {
-            let mut g = sturdy_game(11);
-            for _ in 0..dawdle {
-                g.step(Action::Wait);
-            }
-            for _ in 0..5000 {
-                if g.depth > 1 {
-                    break;
-                }
-                let a = sensible_action(&g);
-                g.step(a);
-            }
-            assert_eq!(g.depth, 2);
-            g
-        };
-        let (a, b) = (reach_depth_2(0), reach_depth_2(25));
-        assert_ne!(a.tick, b.tick, "the two routes should differ");
-        assert_eq!(a.map.tiles, b.map.tiles);
-        let spawn = |g: &Game| -> Vec<(Kind, Pos)> {
-            g.entities
-                .iter()
-                .filter(|e| !e.is_player())
-                .map(|e| (e.kind, e.pos))
-                .collect()
-        };
-        // Compare against a fresh look at the floor, before anything moved.
-        assert_eq!(spawn(&a).len(), content::spawn_count(2));
-        assert_eq!(a.pickups, b.pickups);
-        assert_eq!(
-            spawn(&a).iter().map(|s| s.0).collect::<Vec<_>>(),
-            spawn(&b).iter().map(|s| s.0).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn walking_into_a_wall_costs_no_time() {
-        // Use the first seed whose entry cell touches a wall.
-        let (mut g, dir) = (0..200u64)
-            .find_map(|seed| {
-                let g = Game::new(seed);
-                let me = g.player_pos();
-                let dir = Dir::ALL
-                    .into_iter()
-                    .find(|d| !g.map.passable(me.step(*d)))?;
-                Some((g, dir))
-            })
-            .expect("some seed starts next to a wall");
-        let me = g.player_pos();
-        let before = g.state_hash();
-        let ev = g.step(Action::Move(dir));
-        assert_eq!(ev, vec![Event::Bump { pos: me.step(dir) }]);
-        assert_eq!(g.state_hash(), before);
-        assert_eq!(g.tick, 0);
-
-        // Descending away from the exit is likewise free.
-        assert!(!g.on_exit());
-        assert!(g.step(Action::Descend).is_empty());
-        assert_eq!(g.state_hash(), before);
-    }
-
-    #[test]
-    fn waiting_advances_one_tick() {
-        let mut g = Game::new(4);
-        for expected in 1..=5 {
-            g.step(Action::Wait);
-            assert_eq!(g.tick, expected);
-        }
-    }
-
-    #[test]
-    fn fuzz_random_play_keeps_invariants() {
-        for seed in 0..60u64 {
-            let mut g = Game::new(seed);
-            let mut inputs = Rng::new(seed ^ 0xABCD);
-            for _ in 0..800 {
-                let a = random_action(&mut inputs);
-                g.step(a);
-                check_invariants(&g);
-                if g.is_over() {
-                    // A finished game ignores further input.
-                    let h = g.state_hash();
-                    assert!(g.step(Action::Wait).is_empty());
-                    assert_eq!(g.state_hash(), h);
-                    break;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn every_run_ends_and_unprotected_bots_can_die() {
-        let mut deaths = 0;
-        let mut deepest = 1;
-        for seed in 0..80u64 {
-            let mut g = Game::new(seed);
-            for _ in 0..6000 {
-                if g.is_over() {
-                    break;
-                }
-                let a = sensible_action(&g);
-                g.step(a);
-                check_invariants(&g);
-            }
-            deepest = deepest.max(g.depth);
-            match g.state {
-                RunState::Won => assert_eq!(g.depth, FINAL_DEPTH),
-                RunState::Dead { .. } => {
-                    deaths += 1;
-                    assert!(g.player().rss <= 0);
-                }
-                RunState::Playing => panic!("seed {seed} never finished"),
-            }
-        }
-        assert!(
-            deaths > 0,
-            "a bot that walks into everything should die sometimes"
-        );
-        assert!(deepest > 1, "no run got past the first floor");
-    }
-
-    #[test]
-    fn taking_the_last_exit_wins() {
-        let mut g = sturdy_game(8);
-        let mut descents = 0;
-        for _ in 0..20_000 {
-            if g.is_over() {
-                break;
-            }
-            let a = sensible_action(&g);
-            let ev = g.step(a);
-            descents += ev
-                .iter()
-                .filter(|e| matches!(e, Event::Descended { .. }))
-                .count();
-            check_invariants(&g);
-        }
-        assert_eq!(g.state, RunState::Won);
-        assert_eq!(g.depth, FINAL_DEPTH);
-        assert_eq!(descents as u32, FINAL_DEPTH - 1);
-        assert!(g.stats.kills > 0);
-    }
-
-    #[test]
-    fn killing_a_hostile_frees_pages_where_it_stood() {
-        let mut g = sturdy_game(2);
-        for _ in 0..6000 {
-            let a = sensible_action(&g);
-            let ev = g.step(a);
-            if let Some(Event::Died {
-                pos, freed, pid, ..
-            }) = ev.iter().find(|e| matches!(e, Event::Died { .. }))
-            {
-                let pile = g.pickup_at(*pos).expect("pages dropped at the corpse");
-                assert!(pile.pages >= *freed);
-                assert!(*freed >= 1);
-                assert_eq!(g.stats.kills, 1);
-                assert!(g.entity(*pid).is_none());
-                return;
-            }
-            assert!(!g.is_over(), "run ended before the first kill");
-        }
-        panic!("no kill in 6000 steps");
-    }
-
-    #[test]
-    fn pickups_heal_then_grow_the_address_space() {
-        let mut g = Game::new(1);
-        let pid = g.player;
-        let here = g.player_pos();
-        let mut ev = Vec::new();
-
-        g.entity_mut(pid).unwrap().rss = 20;
-        g.pickups.push(Pickup {
-            pos: here,
-            pages: 10,
-        });
-        g.collect_pickup(here, &mut ev);
-        assert_eq!((g.player().rss, g.player().rss_max), (30, 48));
-
-        // 26 pages into an 18-page hole: full heal, and a quarter of the
-        // 8 surplus pages becomes new capacity.
-        g.pickups.push(Pickup {
-            pos: here,
-            pages: 26,
-        });
-        g.collect_pickup(here, &mut ev);
-        assert_eq!((g.player().rss, g.player().rss_max), (50, 50));
-        assert_eq!(g.stats.pages_mapped, 36);
-        assert!(g.pickup_at(here).is_none());
-        assert_eq!(ev.len(), 2);
-    }
-}
+mod tests;

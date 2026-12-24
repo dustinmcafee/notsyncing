@@ -19,9 +19,9 @@ pub mod sched;
 
 mod ai;
 
-pub use content::{FINAL_DEPTH, Kind, Region};
-pub use entity::{Entity, PLAYER_PID, Pickup, Pid};
+pub use content::{Errno, FINAL_DEPTH, Faction, Kind, Region, Syscall};
+pub use entity::{Entity, OOM_KILLER_PID, PLAYER_PID, Pickup, Pid};
 pub use event::{Event, Level};
-pub use game::{Action, Game, RunState, Stats};
+pub use game::{Action, Game, Rules, RunState, Stats};
 pub use grid::{Dir, Grid, Pos};
 pub use map::{Map, Tile};

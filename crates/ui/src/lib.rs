@@ -9,8 +9,8 @@ mod input;
 mod render;
 mod theme;
 
-pub use app::{App, Overlay, Panel, Screen};
-pub use input::Input;
+pub use app::{App, Mode, Overlay, Panel, Screen};
+pub use input::{ABILITY_KEYS, Input};
 pub use render::buffer_text;
 
 #[cfg(test)]

@@ -1,24 +1,49 @@
 //! What a non-player process does with its turn.
 
-use crate::content::{Kind, LEAK_CAP};
+use crate::content::{Faction, Kind, LEAK_CAP, LEAK_PERIOD, OOM_OFF};
 use crate::entity::Pid;
 use crate::event::Event;
 use crate::game::{ACTION_COST, Game};
 use crate::grid::{Dir, Grid, Pos};
 use crate::path;
 
-/// Runs one turn for `pid` and returns its cost. `flow` is the walking
-/// distance to the player from every cell.
-pub(crate) fn act(g: &mut Game, pid: Pid, flow: &Grid<u16>, ev: &mut Vec<Event>) -> u32 {
-    let Some(me) = g.entity(pid) else {
+/// Walking distances computed once per step and shared by every actor.
+pub(crate) struct Flows {
+    /// To the nearest of the player and their forks.
+    pub friends: Grid<u16>,
+    /// To the player alone.
+    pub player: Grid<u16>,
+}
+
+/// Children chase a hostile only if it is within this many steps.
+const CHILD_CHASE_RANGE: u16 = 6;
+/// Children stay within this distance of the player when idle.
+const CHILD_LEASH: i32 = 2;
+
+/// Runs one turn for `pid` and returns its cost.
+pub(crate) fn act(g: &mut Game, pid: Pid, flows: &Flows, ev: &mut Vec<Event>) -> u32 {
+    let Some(me) = g.entity_mut(pid) else {
         return ACTION_COST;
     };
-    let (kind, pos, awake) = (me.kind, me.pos, me.awake);
+    me.age += 1;
+    match me.faction() {
+        Faction::Hostile => hostile(g, pid, flows, ev),
+        Faction::Ally => child(g, pid, flows, ev),
+        Faction::Kernel => oom_killer(g, pid, ev),
+        Faction::Player => {}
+    }
+    ACTION_COST
+}
+
+fn hostile(g: &mut Game, pid: Pid, flows: &Flows, ev: &mut Vec<Event>) {
+    let Some(me) = g.entity(pid) else { return };
+    let (kind, pos, awake, age) = (me.kind, me.pos, me.awake, me.age);
     let player_pos = g.player_pos();
     let proto = kind.proto();
 
     // A leak leaks whether or not anyone is watching.
     if kind == Kind::Leak
+        && age.is_multiple_of(LEAK_PERIOD)
         && let Some(e) = g.entity_mut(pid)
         && e.rss_max < LEAK_CAP
     {
@@ -35,12 +60,19 @@ pub(crate) fn act(g: &mut Game, pid: Pid, flow: &Grid<u16>, ev: &mut Vec<Event>)
             }
             ev.push(Event::Woke { pid, kind, pos });
         }
-        return ACTION_COST;
+        return;
     }
 
-    if pos.cheb(player_pos) <= 1 {
-        g.attack(pid, g.player, ev);
-        return ACTION_COST;
+    // Attack an adjacent friend, the player for preference.
+    let victim = g
+        .entities
+        .iter()
+        .filter(|e| e.is_friend() && e.pos.cheb(pos) <= 1)
+        .min_by_key(|e| (!e.is_player(), e.pid))
+        .map(|e| e.pid);
+    if let Some(victim) = victim {
+        g.attack(pid, victim, ev);
+        return;
     }
 
     match kind {
@@ -50,12 +82,84 @@ pub(crate) fn act(g: &mut Game, pid: Pid, flow: &Grid<u16>, ev: &mut Vec<Event>)
         }
         Kind::WildPointer if pos.cheb(player_pos) > 2 && g.rng.chance(1, 4) => {
             if !dereference(g, pid, pos, player_pos, ev) {
-                approach(g, pid, pos, flow, ev);
+                approach(g, pid, pos, &flows.friends, ev);
             }
         }
-        _ => approach(g, pid, pos, flow, ev),
+        _ => approach(g, pid, pos, &flows.friends, ev),
     }
-    ACTION_COST
+}
+
+/// A fork of the player: fights what is next to it, chases what is close,
+/// and otherwise stays near its parent.
+fn child(g: &mut Game, pid: Pid, flows: &Flows, ev: &mut Vec<Event>) {
+    let Some(me) = g.entity(pid) else { return };
+    let pos = me.pos;
+
+    let adjacent_foe = g
+        .entities
+        .iter()
+        .filter(|e| e.is_hostile() && e.pos.cheb(pos) <= 1)
+        .map(|e| e.pid)
+        .min();
+    if let Some(foe) = adjacent_foe {
+        g.attack(pid, foe, ev);
+        return;
+    }
+
+    let foes: Vec<Pos> = g
+        .entities
+        .iter()
+        .filter(|e| e.is_hostile() && g.map.is_visible(e.pos))
+        .map(|e| e.pos)
+        .collect();
+    if !foes.is_empty() {
+        let flow = path::flow_map(g.map.w(), g.map.h(), &foes, |p| g.map.passable(p));
+        if flow[pos] <= CHILD_CHASE_RANGE {
+            approach(g, pid, pos, &flow, ev);
+            return;
+        }
+    }
+
+    if pos.cheb(g.player_pos()) > CHILD_LEASH {
+        approach(g, pid, pos, &flows.player, ev);
+    }
+}
+
+/// The OOM killer walks straight at whichever process holds the most
+/// memory, through anything, and kills it on contact. It re-picks its target
+/// every turn, and leaves once pressure has eased.
+fn oom_killer(g: &mut Game, pid: Pid, ev: &mut Vec<Event>) {
+    let permille = g.pressure();
+    if permille < OOM_OFF {
+        g.entities.retain(|e| e.pid != pid);
+        ev.push(Event::OomDone { permille });
+        return;
+    }
+    let Some(me) = g.entity(pid) else { return };
+    let pos = me.pos;
+    let Some(target) = g.oom_target() else { return };
+    let (target_pid, target_pos) = (target.pid, target.pos);
+
+    if pos.cheb(target_pos) <= 1 {
+        g.oom_kill(target_pid, ev);
+        return;
+    }
+
+    let dx = (target_pos.x - pos.x).signum();
+    let dy = (target_pos.y - pos.y).signum();
+    for (sx, sy) in [(dx, dy), (dx, 0), (0, dy)] {
+        if (sx, sy) == (0, 0) {
+            continue;
+        }
+        let to = Pos::new(pos.x + sx, pos.y + sy);
+        if g.map.in_bounds(to) && g.entity_at(to).is_none() {
+            if let Some(e) = g.entity_mut(pid) {
+                e.pos = to;
+            }
+            ev.push(Event::Moved { pid, from: pos, to });
+            return;
+        }
+    }
 }
 
 fn try_move(g: &mut Game, pid: Pid, from: Pos, to: Pos, ev: &mut Vec<Event>) -> bool {

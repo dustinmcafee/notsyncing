@@ -21,10 +21,15 @@ const WALL_DIM_BG: Color = Color::Rgb(22, 24, 34);
 const FLOOR_LIT_FG: Color = Color::Rgb(86, 95, 137);
 const FLOOR_DIM_FG: Color = Color::Rgb(40, 45, 66);
 const FLASH_BG: Color = Color::Rgb(120, 30, 50);
+const SPARK_BG: Color = Color::Rgb(20, 80, 100);
+const TARGET_BG: Color = Color::Rgb(40, 52, 80);
+const VOID_LIT_FG: Color = Color::Rgb(44, 50, 74);
+const VOID_DIM_FG: Color = Color::Rgb(28, 32, 48);
 
 pub const WALL: char = '#';
 pub const FLOOR: char = '\u{b7}'; // middle dot
-pub const VOID: char = ' ';
+pub const VOID: char = '\u{2591}'; // light shade
+pub const DISSOLVE: char = '\u{2592}'; // medium shade
 pub const EXIT: char = '>';
 pub const PAGES: char = '+';
 
@@ -67,6 +72,30 @@ pub fn exit(lit: bool) -> Style {
     }
 }
 
+pub fn void(lit: bool) -> Style {
+    Style::new()
+        .fg(if lit { VOID_LIT_FG } else { VOID_DIM_FG })
+        .bg(BG)
+}
+
+pub fn dissolve() -> Style {
+    Style::new().fg(WARN).bg(BG)
+}
+
+pub fn spark(style: Style) -> Style {
+    style.bg(SPARK_BG)
+}
+
+/// A cell the current syscall could be aimed at.
+pub fn target(style: Style) -> Style {
+    style.bg(TARGET_BG)
+}
+
+/// The targeting cursor.
+pub fn cursor(style: Style) -> Style {
+    style.fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
+}
+
 pub fn pages() -> Style {
     Style::new().fg(TEAL).bg(BG)
 }
@@ -77,6 +106,13 @@ pub fn entity(kind: Kind) -> Style {
         Kind::Orphan => GOOD,
         Kind::Leak => VIOLET,
         Kind::WildPointer => BAD,
+        Kind::Child => TEAL,
+        Kind::OomKiller => {
+            return Style::new()
+                .fg(Color::Rgb(255, 255, 255))
+                .bg(Color::Rgb(190, 30, 60))
+                .add_modifier(Modifier::BOLD);
+        }
     };
     Style::new().fg(fg).bg(BG).add_modifier(Modifier::BOLD)
 }
@@ -94,6 +130,18 @@ pub fn level(level: Level) -> Style {
         Level::Kernel => DIM,
     };
     Style::new().fg(fg).bg(BG)
+}
+
+/// Colour for memory pressure in permille.
+pub fn pressure(permille: i32) -> Color {
+    use notsyncing_core::content::{KSWAPD_ON, PRESSURE_CRITICAL};
+    if permille >= PRESSURE_CRITICAL {
+        BAD
+    } else if permille >= KSWAPD_ON {
+        WARN
+    } else {
+        GOOD
+    }
 }
 
 /// Colour for a health-like fraction: green when full, red when nearly gone.

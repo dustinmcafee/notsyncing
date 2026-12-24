@@ -1,5 +1,5 @@
-use crate::{App, Input, Overlay, Screen, buffer_text};
-use notsyncing_core::{Dir, Pos, RunState, path};
+use crate::{App, Input, Mode, Overlay, Panel, Screen, buffer_text};
+use notsyncing_core::{Dir, Kind, Pos, RunState, Syscall, Tile, path};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -45,10 +45,16 @@ fn wide_layout_shows_map_top_and_dmesg_together() {
         " top ",
         " dmesg ",
         "PID COMM",
-        " 4242 sh",
+        "4242 sh",
         "Mem[",
+        "Prs[",
+        "CPU[",
         "find the exit",
-        "depth 1/3",
+        "d1/3",
+        "f fork 6",
+        "x kill 4",
+        "m mmap 2",
+        "d madvise",
     ] {
         assert!(text.contains(needle), "missing {needle:?} in\n{text}");
     }
@@ -60,23 +66,90 @@ fn compact_layout_switches_panels() {
     let mut app = playing(1);
     let text = frame(&mut app, 45, 30);
     assert_eq!(text.matches('@').count(), 1, "{text}");
-    assert!(text.contains(" dmesg  top "), "{text}");
+    assert!(text.contains(" dmesg  top  sys "), "{text}");
+    assert!(text.contains(" sh 48/48M P50% C12"), "{text}");
     assert!(text.contains("find the exit"), "{text}");
     assert!(!text.contains("PID COMM"), "{text}");
 
     app.input(Input::NextPanel);
     let text = frame(&mut app, 45, 30);
+    assert_eq!(app.panel(), Panel::Top);
     assert!(text.contains("PID COMM"), "{text}");
-    assert!(text.contains(" 4242 sh"), "{text}");
+    assert!(text.contains("4242 sh"), "{text}");
     assert!(!text.contains("find the exit"), "{text}");
 
-    // Tapping the tab bar switches back.
-    let tabs = app.tabs_area.unwrap();
+    app.input(Input::NextPanel);
+    let text = frame(&mut app, 45, 30);
+    assert_eq!(app.panel(), Panel::Sys);
+    for needle in [
+        " f fork",
+        " x kill",
+        " m mmap",
+        " d madvise",
+        "child takes 1/4 of your RES",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+
+    // Tapping a tab selects that panel directly.
+    let (dmesg_tab, _) = app
+        .tab_areas
+        .iter()
+        .find(|(_, p)| *p == Panel::Dmesg)
+        .copied()
+        .unwrap();
     app.input(Input::TapCell {
-        x: tabs.x + 1,
-        y: tabs.y,
+        x: dmesg_tab.x + 1,
+        y: dmesg_tab.y,
     });
+    assert_eq!(app.panel(), Panel::Dmesg);
     assert!(frame(&mut app, 45, 30).contains("find the exit"));
+    // Tapping the body of an ordinary panel moves on to the next one.
+    let body = app.panel_area.unwrap();
+    app.input(Input::TapCell {
+        x: body.x + 2,
+        y: body.y + 1,
+    });
+    assert_eq!(app.panel(), Panel::Top);
+}
+
+#[test]
+fn tapping_a_row_of_the_sys_panel_makes_that_call() {
+    let mut app = playing(1);
+    app.input(Input::NextPanel);
+    app.input(Input::NextPanel);
+    frame(&mut app, 45, 30);
+    let body = app.panel_area.unwrap();
+    let row = |sys: Syscall| body.y + Syscall::ALL.iter().position(|s| *s == sys).unwrap() as u16;
+
+    // madvise needs no target: it happens at once.
+    app.input(Input::TapCell {
+        x: body.x + 3,
+        y: row(Syscall::Madvise),
+    });
+    assert_eq!(app.game().player().rss, 36);
+    assert_eq!(app.game().tick, 1);
+
+    // mmap needs one: the tap opens the cursor instead.
+    frame(&mut app, 45, 30);
+    app.input(Input::TapCell {
+        x: body.x + 3,
+        y: row(Syscall::Mmap),
+    });
+    assert!(matches!(
+        app.mode(),
+        Mode::Target {
+            sys: Syscall::Mmap,
+            ..
+        }
+    ));
+    assert_eq!(app.game().tick, 1);
+    let text = frame(&mut app, 45, 30);
+    assert!(text.contains("mmap: aim, Enter fire"), "{text}");
+    assert!(
+        app.tab_areas.is_empty(),
+        "tabs are replaced by the hint while aiming"
+    );
 }
 
 #[test]
@@ -225,7 +298,10 @@ fn help_overlay_opens_and_any_key_closes_it() {
     for (w, h) in [(80, 24), (45, 30)] {
         let text = frame(&mut app, w, h);
         assert!(text.contains("man notsyncing"), "{text}");
-        assert!(text.contains("Your memory (RES) is your health."), "{text}");
+        assert!(
+            text.contains("RES is your health and your OOM score."),
+            "{text}"
+        );
     }
     let tick = app.game().tick;
     app.input(Input::Wait);
@@ -287,10 +363,17 @@ fn death_shows_the_panic_screen_and_restart_uses_a_new_seed() {
     let first_seed = app.game().seed;
     for (w, h) in [(80, 24), (45, 30)] {
         let text = frame(&mut app, w, h);
+        let cause = match app.game().state {
+            RunState::Dead {
+                by: Kind::OomKiller,
+            } => "Out of memory: Killed process 4242 (sh)",
+            _ => "sh[4242]: segfault at 0, terminated",
+        };
         for needle in [
             "Kernel panic - not syncing",
-            "Killed process 4242 (sh)",
+            cause,
             "reaped",
+            "reclaimed",
             "end trace",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
@@ -305,4 +388,228 @@ fn death_shows_the_panic_screen_and_restart_uses_a_new_seed() {
     assert_eq!(app.screen(), Screen::Play);
     assert_ne!(app.game().seed, first_seed);
     assert_eq!(app.game().tick, 0);
+}
+
+#[test]
+fn fork_key_puts_a_child_on_the_map() {
+    let mut app = playing(1);
+    frame(&mut app, 80, 24);
+    assert_eq!(Input::from_char('d'), Some(Input::Ability(3)));
+
+    app.input(Input::from_char('f').unwrap());
+    assert_eq!(app.game().children().count(), 1);
+    assert_eq!(app.game().player().rss, 36);
+    let text = frame(&mut app, 80, 24);
+    assert_eq!(text.matches('&').count(), 1, "{text}");
+    assert!(text.contains("fork: child sh["), "{text}");
+
+    // The child is itself a process that kill can be aimed at.
+    let tick = app.game().tick;
+    app.input(Input::from_char('x').unwrap());
+    assert!(matches!(
+        app.mode(),
+        Mode::Target {
+            sys: Syscall::Kill,
+            ..
+        }
+    ));
+    app.input(Input::Cancel);
+    assert_eq!(app.mode(), Mode::Normal);
+    assert_eq!(app.game().tick, tick);
+}
+
+#[test]
+fn kill_with_nothing_in_range_is_refused_politely() {
+    let mut app = playing(1);
+    assert!(!app.game().hostile_visible());
+    app.input(Input::from_char('x').unwrap());
+    assert_eq!(app.mode(), Mode::Normal);
+    assert_eq!(app.game().tick, 0);
+    assert!(frame(&mut app, 80, 24).contains("kill: nothing in range"));
+}
+
+#[test]
+fn aiming_mmap_with_the_cursor_and_firing() {
+    let mut app = playing(1);
+    frame(&mut app, 80, 24);
+    app.input(Input::from_char('m').unwrap());
+    let Mode::Target { sys, cursor } = app.mode() else {
+        panic!("not aiming")
+    };
+    assert_eq!(sys, Syscall::Mmap);
+    let targets = app.game().targets(Syscall::Mmap);
+    assert_eq!(
+        cursor, targets[0],
+        "the cursor starts on the nearest target"
+    );
+    assert_eq!(app.game().map.tiles[cursor], Tile::Wall);
+
+    // Tab walks through the targets and wraps around.
+    app.input(Input::NextPanel);
+    assert_eq!(
+        app.mode(),
+        Mode::Target {
+            sys,
+            cursor: targets[1]
+        }
+    );
+    for _ in 1..targets.len() {
+        app.input(Input::NextPanel);
+    }
+    assert_eq!(app.mode(), Mode::Target { sys, cursor });
+
+    // Movement keys move the cursor, not the player, and it cannot leave reach.
+    let me = app.game().player_pos();
+    for _ in 0..10 {
+        app.input(Input::Move(Dir::W));
+    }
+    let Mode::Target { cursor: moved, .. } = app.mode() else {
+        panic!()
+    };
+    assert_eq!(app.game().player_pos(), me);
+    assert_eq!(app.game().tick, 0);
+    assert_eq!(moved.x, (me.x - Syscall::Mmap.range()).max(0));
+
+    // Firing at something that cannot be mapped is refused and keeps the cursor.
+    let floor = Dir::ALL
+        .into_iter()
+        .map(|d| me.step(d))
+        .find(|p| app.game().map.passable(*p))
+        .unwrap();
+    frame(&mut app, 80, 24);
+    let (x, y) = screen_pos(&app, floor);
+    app.input(Input::TapCell { x, y });
+    assert_eq!(app.mode(), Mode::Target { sys, cursor: floor });
+    assert_eq!(app.game().tick, 0);
+    assert!(frame(&mut app, 80, 24).contains("mmap: Invalid argument (EINVAL)"));
+
+    // Tapping a real target fires at once and leaves aiming.
+    let (x, y) = screen_pos(&app, cursor);
+    app.input(Input::TapCell { x, y });
+    assert_eq!(app.mode(), Mode::Normal);
+    assert_eq!(app.game().map.tiles[cursor], Tile::Floor);
+    assert_eq!(app.game().tick, 1);
+    assert_eq!(app.game().cpu, 12 - 4);
+}
+
+#[test]
+fn pressing_the_key_twice_fires_at_the_suggested_target() {
+    let mut app = playing(1);
+    app.input(Input::from_char('m').unwrap());
+    let Mode::Target { cursor, .. } = app.mode() else {
+        panic!()
+    };
+    app.input(Input::from_char('m').unwrap());
+    assert_eq!(app.mode(), Mode::Normal);
+    assert_eq!(app.game().map.tiles[cursor], Tile::Floor);
+    // A different syscall key switches what is being aimed.
+    app.input(Input::from_char('m').unwrap());
+    app.input(Input::from_char('d').unwrap());
+    assert_eq!(app.mode(), Mode::Normal);
+    assert_eq!(app.game().player().rss, 36);
+}
+
+/// Waits until the OOM killer shows up, on a seed where the player lives
+/// that long.
+fn wait_for_the_oom_killer() -> App {
+    (1..40u64)
+        .find_map(|seed| {
+            let mut app = playing(seed);
+            for _ in 0..400 {
+                if app.game().oom_killer().is_some() {
+                    return Some(app);
+                }
+                if app.game().is_over() {
+                    return None;
+                }
+                app.input(Input::Wait);
+            }
+            None
+        })
+        .expect("some seed reaches the OOM killer by waiting")
+}
+
+#[test]
+fn the_oom_killer_is_announced_everywhere() {
+    let mut app = wait_for_the_oom_killer();
+    assert_eq!(app.screen(), Screen::Play);
+    let target = app.game().oom_target().unwrap();
+    let hunted = if target.is_player() {
+        "K hunting you".to_string()
+    } else {
+        format!("K hunting {}[{}]", target.comm(), target.pid)
+    };
+    app.tick(5000);
+
+    let text = frame(&mut app, 80, 24);
+    for needle in [hunted.as_str(), "71 oom_kill", "invoked oom-killer"] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+    // It is drawn on the map wherever it is, seen or not.
+    let killer = app.game().oom_killer().unwrap().pos;
+    let view = app.map_view.unwrap();
+    let on_screen = killer.x >= view.origin.x
+        && killer.y >= view.origin.y
+        && killer.x < view.origin.x + i32::from(view.area.width)
+        && killer.y < view.origin.y + i32::from(view.area.height);
+    if on_screen {
+        let (x, y) = screen_pos(&app, killer);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        app.render(buf.area, &mut buf);
+        assert_eq!(buf[(x, y)].symbol(), "K");
+    }
+    let text = frame(&mut app, 45, 30);
+    assert!(text.contains(&hunted), "{text}");
+}
+
+#[test]
+fn the_oom_target_is_marked_in_top() {
+    let mut app = playing(1);
+    let text = frame(&mut app, 80, 24);
+    // Alone in view, the player is the biggest process.
+    assert!(text.contains("\u{25ba}4242 sh"), "{text}");
+    assert_eq!(app.game().oom_target().map(|e| e.kind), Some(Kind::Player));
+}
+
+#[test]
+fn reclaimed_ground_dissolves_and_then_shows_as_void() {
+    // Walk towards the exit until kswapd has eaten some of what is behind.
+    let mut app = (1..40u64)
+        .find_map(|seed| {
+            let mut app = playing(seed);
+            for _ in 0..600 {
+                if app.game().stats.reclaimed > 20 && app.is_animating() {
+                    return Some(app);
+                }
+                if app.game().is_over() {
+                    return None;
+                }
+                let g = app.game();
+                let me = g.player_pos();
+                let flow =
+                    path::flow_map(g.map.w(), g.map.h(), &[g.map.exit], |p| g.map.passable(p));
+                let step = path::downhill(&flow, me, |p| g.entity_at(p).is_none())
+                    .filter(|_| !g.on_exit());
+                app.input(match step {
+                    Some(next) => Input::Move(me.dir_to(next).unwrap()),
+                    None => Input::Wait,
+                });
+            }
+            None
+        })
+        .expect("some seed sees reclaim");
+    // Big enough to show the whole map, so nothing is off screen.
+    let dissolving = frame(&mut app, 120, 44);
+    assert!(
+        dissolving.contains('\u{2592}'),
+        "no dissolve drawn:\n{dissolving}"
+    );
+    app.tick(5000);
+    assert!(!app.is_animating());
+    let settled = frame(&mut app, 120, 44);
+    assert!(settled.contains('\u{2591}'), "no void drawn:\n{settled}");
+    assert!(
+        !settled.contains('\u{2592}'),
+        "dissolve should have finished:\n{settled}"
+    );
 }

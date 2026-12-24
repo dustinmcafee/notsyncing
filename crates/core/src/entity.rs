@@ -1,16 +1,14 @@
 //! Processes: the player and everything else that takes turns.
 
-use crate::content::Kind;
+use crate::content::{FLOOR_RAM, Faction, Kind};
 use crate::grid::Pos;
 use serde::{Deserialize, Serialize};
 
 pub type Pid = u32;
 
 pub const PLAYER_PID: Pid = 4242;
-
-/// Total memory of a floor, in megabytes. An entity's OOM score is its share
-/// of this, scaled to 0..=1000 as the kernel does.
-pub const FLOOR_RAM: i32 = 256;
+/// The OOM killer runs as a low-numbered kernel thread.
+pub const OOM_KILLER_PID: Pid = 71;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entity {
@@ -27,6 +25,8 @@ pub struct Entity {
     pub vruntime: u64,
     /// Hostiles sleep until they notice the player.
     pub awake: bool,
+    /// Turns taken so far.
+    pub age: u32,
 }
 
 impl Entity {
@@ -41,12 +41,30 @@ impl Entity {
             rss_max: proto.rss,
             nice: proto.nice,
             vruntime: now,
-            awake: kind == Kind::Player,
+            awake: kind.faction() != Faction::Hostile,
+            age: 0,
         }
     }
 
     pub fn is_player(&self) -> bool {
         self.kind == Kind::Player
+    }
+
+    pub fn faction(&self) -> Faction {
+        self.kind.faction()
+    }
+
+    pub fn is_hostile(&self) -> bool {
+        self.faction() == Faction::Hostile
+    }
+
+    /// The player or one of their forks.
+    pub fn is_friend(&self) -> bool {
+        matches!(self.faction(), Faction::Player | Faction::Ally)
+    }
+
+    pub fn is_kernel(&self) -> bool {
+        self.faction() == Faction::Kernel
     }
 
     pub fn comm(&self) -> &'static str {
@@ -57,9 +75,11 @@ impl Entity {
         self.kind.glyph()
     }
 
-    /// The more memory a process holds, the likelier the OOM killer picks it.
-    pub fn oom_score(&self) -> i32 {
-        (self.rss.max(0) * 1000 / FLOOR_RAM).clamp(0, 1000)
+    /// The more memory a process holds, the likelier the OOM killer picks
+    /// it: its share of the floor's memory, scaled to 0..=1000 as the kernel
+    /// does. Kernel threads have no score and are never picked.
+    pub fn oom_score(&self) -> Option<i32> {
+        (!self.is_kernel()).then(|| (self.rss.max(0) * 1000 / FLOOR_RAM).clamp(0, 1000))
     }
 }
 

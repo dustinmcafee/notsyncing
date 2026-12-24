@@ -29,10 +29,15 @@ pub enum Input {
     Quit,
     /// Leave the program immediately.
     ForceQuit,
+    /// Make the syscall at this index of `Syscall::ALL`.
+    Ability(u8),
     /// A key with no binding. It does nothing in play, but still dismisses
     /// "press any key" overlays.
     Other,
 }
+
+/// The key for each syscall, in the order of `Syscall::ALL`.
+pub const ABILITY_KEYS: [char; 4] = ['f', 'x', 'm', 'd'];
 
 impl Input {
     /// The standard binding for a printable key. Frontends handle
@@ -52,7 +57,10 @@ impl Input {
             '?' => Input::Help,
             'q' => Input::Quit,
             'r' => Input::Restart,
-            _ => return None,
+            _ => {
+                let index = ABILITY_KEYS.iter().position(|k| *k == c)?;
+                Input::Ability(index as u8)
+            }
         })
     }
 }
@@ -69,5 +77,15 @@ mod tests {
         assert_eq!(Input::from_char('y'), Some(Input::Move(Dir::NW)));
         assert_eq!(Input::from_char('n'), Some(Input::Move(Dir::SE)));
         assert_eq!(Input::from_char('Z'), None);
+    }
+
+    #[test]
+    fn every_syscall_has_a_key_that_nothing_else_uses() {
+        use notsyncing_core::Syscall;
+        assert_eq!(ABILITY_KEYS.len(), Syscall::ALL.len());
+        for (i, key) in ABILITY_KEYS.into_iter().enumerate() {
+            assert_eq!(Input::from_char(key), Some(Input::Ability(i as u8)));
+            assert_eq!(ABILITY_KEYS.iter().filter(|k| **k == key).count(), 1);
+        }
     }
 }

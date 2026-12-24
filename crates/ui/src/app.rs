@@ -2,14 +2,16 @@
 //! and elapsed time change them. Drawing lives in `render.rs`.
 
 use crate::input::Input;
-use notsyncing_core::{Action, Event, Game, Level, PLAYER_PID, Pos, RunState, path, rng};
+use notsyncing_core::{Action, Event, Game, Level, PLAYER_PID, Pos, RunState, Syscall, path, rng};
 use ratatui::layout::{Position, Rect};
 use std::collections::VecDeque;
 
 const LOG_CAPACITY: usize = 200;
 /// Delay between steps when walking to a tapped cell.
 const TRAVEL_STEP_MS: u32 = 45;
-const FLASH_MS: u32 = 160;
+const HIT_MS: u32 = 160;
+const DISSOLVE_MS: u32 = 420;
+const SPARK_MS: u32 = 220;
 /// Taps are ignored this long after a run ends, so a tap meant for the game
 /// does not immediately dismiss the summary.
 const END_SCREEN_GUARD_MS: u32 = 600;
@@ -33,6 +35,30 @@ pub enum Overlay {
 pub enum Panel {
     Dmesg,
     Top,
+    Sys,
+}
+
+impl Panel {
+    pub(crate) const ALL: [Panel; 3] = [Panel::Dmesg, Panel::Top, Panel::Sys];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Panel::Dmesg => " dmesg ",
+            Panel::Top => " top ",
+            Panel::Sys => " sys ",
+        }
+    }
+}
+
+/// What movement keys and taps currently mean.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Normal,
+    /// Choosing the cell a syscall applies to.
+    Target {
+        sys: Syscall,
+        cursor: Pos,
+    },
 }
 
 pub(crate) struct LogLine {
@@ -41,9 +67,20 @@ pub(crate) struct LogLine {
     pub level: Level,
 }
 
-pub(crate) struct Flash {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectKind {
+    /// Something was hit here.
+    Hit,
+    /// This cell is being reclaimed.
+    Dissolve,
+    /// Something appeared here.
+    Spark,
+}
+
+pub(crate) struct Effect {
     pub pos: Pos,
     pub ttl_ms: u32,
+    pub kind: EffectKind,
 }
 
 /// Where the map was last drawn, for turning a tap into a map cell.
@@ -58,13 +95,15 @@ pub struct App {
     pub(crate) screen: Screen,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) panel: Panel,
+    pub(crate) mode: Mode,
     pub(crate) log: VecDeque<LogLine>,
-    pub(crate) flashes: Vec<Flash>,
+    pub(crate) effects: Vec<Effect>,
     /// Remaining cells of a tap-to-walk route, next step last.
     travel: Vec<Pos>,
     travel_ms: u32,
     pub(crate) map_view: Option<MapView>,
-    pub(crate) tabs_area: Option<Rect>,
+    /// Tappable regions recorded by the last draw of the compact layout.
+    pub(crate) tab_areas: Vec<(Rect, Panel)>,
     pub(crate) panel_area: Option<Rect>,
     /// Seed the next run will use.
     pub(crate) next_seed: u64,
@@ -82,12 +121,13 @@ impl App {
             screen: Screen::Title,
             overlay: None,
             panel: Panel::Dmesg,
+            mode: Mode::Normal,
             log: VecDeque::new(),
-            flashes: Vec::new(),
+            effects: Vec::new(),
             travel: Vec::new(),
             travel_ms: 0,
             map_view: None,
-            tabs_area: None,
+            tab_areas: Vec::new(),
             panel_area: None,
             next_seed: seed,
             screen_ms: 0,
@@ -109,6 +149,14 @@ impl App {
         self.overlay
     }
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn panel(&self) -> Panel {
+        self.panel
+    }
+
     pub fn game(&self) -> &Game {
         &self.game
     }
@@ -116,12 +164,42 @@ impl App {
     /// True while something on screen is changing without input, so the
     /// frontend should keep redrawing at full frame rate.
     pub fn is_animating(&self) -> bool {
-        !self.flashes.is_empty() || !self.travel.is_empty()
+        !self.effects.is_empty() || !self.travel.is_empty()
     }
 
     /// True while a tap-to-walk route is still being followed.
     pub fn is_travelling(&self) -> bool {
         !self.travel.is_empty()
+    }
+
+    /// Whether the player could make this syscall right now, at some target.
+    pub(crate) fn usable(&self, sys: Syscall) -> bool {
+        if sys.targeted() {
+            self.game
+                .targets(sys)
+                .iter()
+                .any(|t| self.game.check(sys, Some(*t)).is_ok())
+        } else {
+            self.game.check(sys, None).is_ok()
+        }
+    }
+
+    /// The map cell drawn at a screen position, if any.
+    fn cell_at(&self, x: u16, y: u16) -> Option<Pos> {
+        let view = self
+            .map_view
+            .filter(|v| v.area.contains(Position::new(x, y)))?;
+        Some(Pos::new(
+            view.origin.x + i32::from(x - view.area.x),
+            view.origin.y + i32::from(y - view.area.y),
+        ))
+    }
+
+    /// True when walking on autopilot would be reckless.
+    fn in_danger(&self) -> bool {
+        let hunted = self.game.oom_killer().is_some()
+            && self.game.oom_target().is_some_and(|t| t.is_player());
+        hunted || self.game.hostile_visible()
     }
 
     // ---- input -----------------------------------------------------------
@@ -145,7 +223,10 @@ impl App {
                 Input::Help => self.overlay = Some(Overlay::Help),
                 _ => {}
             },
-            Screen::Play => self.play_input(input),
+            Screen::Play => match self.mode {
+                Mode::Normal => self.play_input(input),
+                Mode::Target { sys, cursor } => self.target_input(sys, cursor, input),
+            },
             Screen::Dead | Screen::Won => match input {
                 Input::Confirm | Input::Restart => self.start_run(),
                 Input::TapCell { .. } if self.screen_ms >= END_SCREEN_GUARD_MS => self.start_run(),
@@ -165,43 +246,124 @@ impl App {
                 self.travel.clear();
                 self.act(Action::Wait);
             }
-            Input::Descend => self.act(Action::Descend),
+            Input::Descend => {
+                self.act(Action::Descend);
+            }
             Input::Confirm => {
                 if self.game.on_exit() {
                     self.act(Action::Descend);
                 }
             }
+            Input::Ability(index) => self.ability(index),
             Input::Cancel => self.travel.clear(),
             Input::Quit => self.overlay = Some(Overlay::ConfirmQuit),
             Input::Help => self.overlay = Some(Overlay::Help),
-            Input::NextPanel => self.toggle_panel(),
+            Input::NextPanel => self.next_panel(),
             Input::TapCell { x, y } => self.tap(x, y),
             Input::Restart | Input::ForceQuit | Input::Other => {}
         }
     }
 
-    fn toggle_panel(&mut self) {
-        self.panel = match self.panel {
-            Panel::Dmesg => Panel::Top,
-            Panel::Top => Panel::Dmesg,
+    fn ability(&mut self, index: u8) {
+        let Some(&sys) = Syscall::ALL.get(usize::from(index)) else {
+            return;
         };
+        self.travel.clear();
+        if !sys.targeted() {
+            self.act(match sys {
+                Syscall::Fork => Action::Fork,
+                _ => Action::Madvise,
+            });
+            return;
+        }
+        match self.game.targets(sys).first() {
+            Some(&cursor) => self.mode = Mode::Target { sys, cursor },
+            None => self.push_log(Level::Warn, format!("{}: nothing in range", sys.name())),
+        }
+    }
+
+    fn target_input(&mut self, sys: Syscall, cursor: Pos, input: Input) {
+        match input {
+            Input::Move(dir) => {
+                let next = cursor.step(dir);
+                let in_reach = self.game.player_pos().cheb(next) <= sys.range();
+                if in_reach && self.game.map.in_bounds(next) {
+                    self.mode = Mode::Target { sys, cursor: next };
+                }
+            }
+            Input::NextPanel => {
+                // Cycle through the sensible targets.
+                let targets = self.game.targets(sys);
+                let at = targets.iter().position(|t| *t == cursor);
+                let next = at.map_or(0, |i| (i + 1) % targets.len().max(1));
+                if let Some(&cursor) = targets.get(next) {
+                    self.mode = Mode::Target { sys, cursor };
+                }
+            }
+            Input::Confirm => self.fire(sys, cursor),
+            // Pressing the same key again fires at the suggested target.
+            Input::Ability(i) if Syscall::ALL.get(usize::from(i)) == Some(&sys) => {
+                self.fire(sys, cursor);
+            }
+            Input::Ability(i) => {
+                self.mode = Mode::Normal;
+                self.ability(i);
+            }
+            Input::TapCell { x, y } => match self.cell_at(x, y) {
+                Some(cell) => {
+                    self.mode = Mode::Target { sys, cursor: cell };
+                    self.fire(sys, cell);
+                }
+                None => self.mode = Mode::Normal,
+            },
+            Input::Cancel | Input::Quit => self.mode = Mode::Normal,
+            Input::Help => self.overlay = Some(Overlay::Help),
+            _ => {}
+        }
+    }
+
+    fn fire(&mut self, sys: Syscall, cursor: Pos) {
+        let action = match sys {
+            Syscall::Kill => Action::Kill(cursor),
+            Syscall::Mmap => Action::Mmap(cursor),
+            Syscall::Fork => Action::Fork,
+            Syscall::Madvise => Action::Madvise,
+        };
+        // A refused call leaves the cursor up so the aim can be corrected.
+        if self.act(action) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn next_panel(&mut self) {
+        let at = Panel::ALL
+            .iter()
+            .position(|p| *p == self.panel)
+            .unwrap_or(0);
+        self.panel = Panel::ALL[(at + 1) % Panel::ALL.len()];
     }
 
     fn tap(&mut self, x: u16, y: u16) {
         let at = Position::new(x, y);
-        let on_panel = self.tabs_area.is_some_and(|r| r.contains(at))
-            || self.panel_area.is_some_and(|r| r.contains(at));
-        if on_panel {
-            self.toggle_panel();
+        if let Some(&(_, panel)) = self.tab_areas.iter().find(|(r, _)| r.contains(at)) {
+            self.panel = panel;
             return;
         }
-        let Some(view) = self.map_view.filter(|v| v.area.contains(at)) else {
+        if let Some(area) = self.panel_area.filter(|r| r.contains(at)) {
+            if self.panel == Panel::Sys {
+                // Each row of the sys panel is one syscall.
+                let row = usize::from(y - area.y);
+                if row < Syscall::ALL.len() {
+                    self.ability(row as u8);
+                }
+            } else {
+                self.next_panel();
+            }
+            return;
+        }
+        let Some(target) = self.cell_at(x, y) else {
             return;
         };
-        let target = Pos::new(
-            view.origin.x + i32::from(x - view.area.x),
-            view.origin.y + i32::from(y - view.area.y),
-        );
         let me = self.game.player_pos();
         self.travel.clear();
 
@@ -228,8 +390,8 @@ impl App {
         let Some(mut route) = path::path(map.w(), map.h(), me, target, known) else {
             return;
         };
-        if self.game.hostile_visible() {
-            // With something hostile in view, move one deliberate step at a time.
+        if self.in_danger() {
+            // With a threat about, move one deliberate step at a time.
             route.truncate(1);
         }
         route.reverse();
@@ -242,10 +404,10 @@ impl App {
     /// Advances animations and tap-to-walk by `dt_ms` of real time.
     pub fn tick(&mut self, dt_ms: u32) {
         self.screen_ms = self.screen_ms.saturating_add(dt_ms);
-        for f in &mut self.flashes {
-            f.ttl_ms = f.ttl_ms.saturating_sub(dt_ms);
+        for e in &mut self.effects {
+            e.ttl_ms = e.ttl_ms.saturating_sub(dt_ms);
         }
-        self.flashes.retain(|f| f.ttl_ms > 0);
+        self.effects.retain(|e| e.ttl_ms > 0);
 
         if self.screen != Screen::Play || self.overlay.is_some() || self.travel.is_empty() {
             self.travel_ms = 0;
@@ -268,9 +430,9 @@ impl App {
             return;
         };
         self.act(Action::Move(dir));
-        // Stop if the step did not land (something moved into the way), if
-        // the run ended, or if anything hostile has come into view.
-        if self.game.player_pos() != next || self.game.is_over() || self.game.hostile_visible() {
+        // Stop if the step did not land (the ground went, or something moved
+        // into the way), if the run ended, or if a threat has appeared.
+        if self.game.player_pos() != next || self.game.is_over() || self.in_danger() {
             self.travel.clear();
         }
     }
@@ -282,8 +444,7 @@ impl App {
         self.next_seed = rng::mix(seed);
         self.game = Game::new(seed);
         self.log.clear();
-        self.flashes.clear();
-        self.travel.clear();
+        self.effects.clear();
         self.panel = Panel::Dmesg;
         self.log_tick = 0;
         self.log_seq = 0;
@@ -310,18 +471,33 @@ impl App {
         self.screen = screen;
         self.screen_ms = 0;
         self.overlay = None;
+        self.mode = Mode::Normal;
         self.travel.clear();
     }
 
-    fn act(&mut self, action: Action) {
+    /// Performs a player action. Returns whether it took any game time; a
+    /// refused action (a wall, a failed syscall) does not.
+    fn act(&mut self, action: Action) -> bool {
         if self.screen != Screen::Play {
-            return;
+            return false;
         }
+        let turns = self.game.stats.turns;
         let events = self.game.step(action);
         for event in &events {
-            match *event {
-                Event::Hit { pos, .. } | Event::Died { pos, .. } => self.flash(pos),
-                Event::Teleported { to, .. } => self.flash(to),
+            match event {
+                Event::Hit { pos, .. } | Event::Signalled { pos, .. } | Event::Died { pos, .. } => {
+                    self.effect(*pos, EffectKind::Hit, HIT_MS);
+                }
+                Event::OomKill { pos, .. } => self.effect(*pos, EffectKind::Hit, DISSOLVE_MS),
+                Event::Teleported { to: pos, .. }
+                | Event::Forked { pos, .. }
+                | Event::Mapped { pos, .. }
+                | Event::OomInvoked { pos, .. } => self.effect(*pos, EffectKind::Spark, SPARK_MS),
+                Event::Reclaimed { cells } => {
+                    for cell in cells {
+                        self.effect(*cell, EffectKind::Dissolve, DISSOLVE_MS);
+                    }
+                }
                 _ => {}
             }
             if let Some((level, text)) = event.describe() {
@@ -333,13 +509,11 @@ impl App {
             RunState::Dead { .. } => self.set_screen(Screen::Dead),
             RunState::Won => self.set_screen(Screen::Won),
         }
+        self.game.stats.turns != turns
     }
 
-    fn flash(&mut self, pos: Pos) {
-        self.flashes.push(Flash {
-            pos,
-            ttl_ms: FLASH_MS,
-        });
+    fn effect(&mut self, pos: Pos, kind: EffectKind, ttl_ms: u32) {
+        self.effects.push(Effect { pos, ttl_ms, kind });
     }
 
     fn push_log(&mut self, level: Level, text: String) {
