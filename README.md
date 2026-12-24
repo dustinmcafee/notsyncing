@@ -194,9 +194,10 @@ signing job prints the certificate's fingerprint in its summary; it should be
 the same for every release. Signing settings that are only half there stop
 the release, and no keystore at all is said in the release notes.
 
-The workflows pin every action to an exact commit and the release builds use
-no cache from earlier runs. `.github/dependabot.yml` proposes updates to
-those pins and to the Rust and Gradle dependencies.
+The workflows pin every action to an exact commit, the release builds use no
+cache from earlier runs, and `rust-toolchain.toml` pins the compiler, so a
+release is built by the same tools every time until one of those is changed
+on purpose.
 
 The signing job runs in a GitHub environment named `release`. The secrets
 work at repository level, but there any workflow on any branch can read

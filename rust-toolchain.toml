@@ -1,0 +1,6 @@
+# One compiler for everyone: this machine, CI and the release builds. A new
+# Rust brings new lints, and those should arrive as a deliberate change here,
+# not as a release that fails on the day.
+[toolchain]
+channel = "1.90.0"
+components = ["rustfmt", "clippy"]

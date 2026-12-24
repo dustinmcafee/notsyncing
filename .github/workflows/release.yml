@@ -113,8 +113,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
       - name: Install what the window library needs
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Format
@@ -160,8 +160,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           for target in $TARGETS; do rustup target add "$target"; done
       - name: Install what the window library needs
         if: runner.os == 'Linux'
@@ -252,8 +252,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:

@@ -122,10 +122,9 @@ impl Game {
     /// can be held for ever.
     pub fn leak_rate(&self) -> i32 {
         let base = self.region.kernel_leak_rate();
-        match self.region.kernel_leak_ramp() {
-            0 => base,
-            ramp => base + (self.floor_ticks / ramp) as i32,
-        }
+        let ramp = self.region.kernel_leak_ramp();
+        // A ramp of zero means the leak never grows.
+        base + self.floor_ticks.checked_div(ramp).unwrap_or(0) as i32
     }
 
     /// Ticks until the OOM killer is called if nothing else changes: nobody
@@ -142,12 +141,8 @@ impl Game {
         let mut kmem_q = self.kmem_q;
         for t in 1..=content::OOM_FORECAST {
             let floor_ticks = self.floor_ticks + t;
-            kmem_q += base
-                + if ramp == 0 {
-                    0
-                } else {
-                    (floor_ticks / ramp) as i32
-                };
+            // A ramp of zero means the leak never grows.
+            kmem_q += base + floor_ticks.checked_div(ramp).unwrap_or(0) as i32;
             if pressure(kmem_q) >= OOM_ON {
                 return Some(t);
             }
