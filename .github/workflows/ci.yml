@@ -23,8 +23,8 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  # What winit needs to build on Linux.
-  LINUX_PACKAGES: pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libwayland-dev
+  # What the window and sound libraries need to build on Linux.
+  LINUX_PACKAGES: pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev
   # The version of cargo-ndk the Android build is known to work with.
   CARGO_NDK_VERSION: 3.1.2
 
@@ -39,7 +39,7 @@ jobs:
           rustup toolchain install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install what the window library needs
+      - name: Install what the window and sound libraries need
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Format
         run: cargo fmt --all --check
@@ -79,7 +79,7 @@ jobs:
           rustup toolchain install
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install what the window library needs
+      - name: Install what the window and sound libraries need
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Test

@@ -11,6 +11,8 @@ pub struct Args {
     pub replay: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub no_save: bool,
+    /// Desktop: do not open a sound device.
+    pub mute: bool,
     pub print_data_dir: bool,
     /// Input script to play before a dump or screenshot.
     pub keys: String,
@@ -65,6 +67,7 @@ pub fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Parsed, Stri
             "--replay" => args.replay = Some(PathBuf::from(value("--replay")?)),
             "--data-dir" => args.data_dir = Some(PathBuf::from(value("--data-dir")?)),
             "--no-save" => args.no_save = true,
+            "--mute" => args.mute = true,
             "--print-data-dir" => args.print_data_dir = true,
             "--fullscreen" => args.fullscreen = true,
             "--keys" => args.keys = value("--keys")?,

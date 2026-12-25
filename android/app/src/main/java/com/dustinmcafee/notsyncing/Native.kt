@@ -33,6 +33,16 @@ object Native {
     /** True once the player has chosen to leave. */
     external fun shouldQuit(): Boolean
 
+    /** Sound will be asked for at [sampleRate] hertz from now on. */
+    external fun audioStart(sampleRate: Int)
+
+    /**
+     * Fills [samples] with the next stretch of sound: 16-bit, stereo, left
+     * and right interleaved. Safe to call from any thread, and never waits
+     * for a frame to be drawn.
+     */
+    external fun audioFill(samples: ShortArray)
+
     const val KEY_ENTER = -1
     const val KEY_ESCAPE = -2
     const val KEY_TAB = -3

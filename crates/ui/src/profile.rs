@@ -87,6 +87,9 @@ pub struct Profile {
     pub tips_on: bool,
     pub theme: ThemeId,
     pub walk_ms: u32,
+    /// How loud: an index into `SOUND_LEVELS`, 0 being off.
+    pub sound: u8,
+    pub music: bool,
 }
 
 impl Default for Profile {
@@ -109,6 +112,8 @@ impl Default for Profile {
             tips_on: true,
             theme: ThemeId::default(),
             walk_ms: WALK_SPEEDS[1].0,
+            sound: 2,
+            music: true,
         }
     }
 }
@@ -142,6 +147,7 @@ impl Profile {
         if !WALK_SPEEDS.iter().any(|(ms, _)| *ms == self.walk_ms) {
             self.walk_ms = WALK_SPEEDS[1].0;
         }
+        self.sound = self.sound.min(crate::sound::SOUND_LEVELS.len() as u8 - 1);
         let excess = self.history.len().saturating_sub(HISTORY_LEN);
         self.history.drain(..excess);
     }

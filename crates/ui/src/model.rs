@@ -191,6 +191,13 @@ impl App {
             .enumerate()
             .map(|(i, item)| {
                 let (label, detail) = match item {
+                    SettingsItem::Sound => (
+                        "sound",
+                        crate::sound::SOUND_LEVELS[usize::from(p.sound) % 4].to_string(),
+                    ),
+                    SettingsItem::Music => {
+                        ("music", if p.music { "on" } else { "off" }.to_string())
+                    }
                     SettingsItem::Theme => ("theme", p.theme.name().to_string()),
                     SettingsItem::Walk => (
                         "walk speed",
@@ -232,6 +239,8 @@ impl App {
                     PauseItem::Resume => ("resume", String::new()),
                     PauseItem::Help => ("keys", String::new()),
                     PauseItem::Status => ("status", String::new()),
+                    PauseItem::Sound => ("sound", setting(SettingsItem::Sound)),
+                    PauseItem::Music => ("music", setting(SettingsItem::Music)),
                     PauseItem::Theme => ("theme", setting(SettingsItem::Theme)),
                     PauseItem::Walk => ("walk speed", setting(SettingsItem::Walk)),
                     PauseItem::Tips => ("tips", setting(SettingsItem::Tips)),

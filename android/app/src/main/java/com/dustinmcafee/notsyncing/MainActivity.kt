@@ -9,6 +9,7 @@ import android.view.WindowManager
 
 class MainActivity : Activity() {
     private lateinit var view: GameView
+    private val audio = AudioPlayer()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,9 +45,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         view.resume()
+        audio.start()
     }
 
     override fun onPause() {
+        // Nothing should be heard from an app that is not on screen.
+        audio.stop()
         view.pause()
         // This may be the last the app hears before it is killed.
         Native.pause()

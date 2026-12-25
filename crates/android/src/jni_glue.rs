@@ -2,12 +2,17 @@
 
 use crate::{Key, Session};
 use jni::JNIEnv;
-use jni::objects::{JByteBuffer, JClass, JString};
+use jni::objects::{JByteBuffer, JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
+use notsyncing_audio::Mixer;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// The synthesiser, for the thread that feeds the sound output. It is kept
+/// apart from the session so that thread never waits on a frame being drawn.
+static SOUND: Mutex<Option<Arc<Mutex<Mixer>>>> = Mutex::new(None);
 
 /// Runs `f` on the running game, if there is one. A panic inside a call
 /// from Java cannot unwind into the JVM: it aborts the process, which is
@@ -124,4 +129,42 @@ pub extern "system" fn Java_com_dustinmcafee_notsyncing_Native_shouldQuit(
     _class: JClass,
 ) -> jboolean {
     jboolean::from(with(false, |s| s.should_quit()))
+}
+
+/// `Native.audioStart(sampleRate)`: sound will be asked for at this rate.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_dustinmcafee_notsyncing_Native_audioStart(
+    _env: JNIEnv,
+    _class: JClass,
+    sample_rate: jint,
+) {
+    let mixer = with(None, |s| Some(s.start_sound(sample_rate.max(0) as u32)));
+    if let Ok(mut guard) = SOUND.lock() {
+        *guard = mixer;
+    }
+}
+
+/// `Native.audioFill(samples)`: fills an array with interleaved stereo
+/// 16-bit samples. Called from the app's sound thread, over and over.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_dustinmcafee_notsyncing_Native_audioFill(
+    env: JNIEnv,
+    _class: JClass,
+    samples: JShortArray,
+) {
+    let Ok(len) = env.get_array_length(&samples) else {
+        return;
+    };
+    let mut out = vec![0i16; len.max(0) as usize];
+    // The outer lock is held only long enough to find the mixer.
+    let mixer = SOUND.lock().ok().and_then(|guard| guard.clone());
+    if let Some(mixer) = mixer
+        && let Ok(mut mixer) = mixer.lock()
+    {
+        mixer.fill_i16(&mut out);
+    }
+    // With no game or no mixer this writes silence, which is right.
+    let _ = env.set_short_array_region(&samples, 0, &out);
 }

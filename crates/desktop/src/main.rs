@@ -3,6 +3,8 @@
 // On Windows, do not open a console window behind the game.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod audio;
+
 use notsyncing_core::Dir;
 use notsyncing_render::Renderer;
 use notsyncing_ui::cli::{self, Args, Parsed, parse_keys};
@@ -37,6 +39,7 @@ OPTIONS:
     --data-dir <DIR>     Where the profile and recordings are kept.
                          Default: the platform's per-user data directory.
     --no-save            Do not read or write the profile or any recording.
+    --mute               No sound, whatever the settings say.
     --screenshot <FILE>  Do not open a window. Apply --keys, write one frame
                          to FILE as a PNG and exit. Implies --no-save.
     --keys <KEYS>        Input script for --screenshot. Ordinary keys are typed
@@ -91,6 +94,8 @@ struct Shell {
     cursor: (f32, f32),
     /// Whether Shift is held, which turns a move into a run.
     shift: bool,
+    /// The sound output, if the machine has one and it is wanted.
+    audio: Option<audio::Audio>,
     error: Option<String>,
 }
 
@@ -116,6 +121,11 @@ impl Shell {
         let dt = now.duration_since(self.last).as_millis().min(250) as u32;
         self.last = now;
         self.app.tick(dt);
+        match &self.audio {
+            Some(audio) => audio.sync(&mut self.app),
+            // Nobody to play them: let them go.
+            None => drop(self.app.take_cues()),
+        }
         self.renderer.update(&self.app, dt);
         self.renderer.draw(&self.app, size.width, size.height);
 
@@ -317,6 +327,14 @@ fn main() -> ExitCode {
         Ok(event_loop) => event_loop,
         Err(e) => return fail(format!("could not start: {e}")),
     };
+    // No sound device is no reason not to play.
+    let audio = if args.mute {
+        None
+    } else {
+        audio::Audio::start()
+            .map_err(|e| eprintln!("notsyncing: playing without sound: {e}"))
+            .ok()
+    };
     let mut shell = Shell {
         app,
         renderer: Renderer::new(),
@@ -328,6 +346,7 @@ fn main() -> ExitCode {
         next_frame: Instant::now(),
         cursor: (0.0, 0.0),
         shift: false,
+        audio,
         error: None,
     };
     let result = event_loop.run_app(&mut shell);

@@ -11,6 +11,7 @@ mod input;
 mod model;
 mod profile;
 mod render;
+mod sound;
 pub mod storage;
 mod theme;
 mod tips;
@@ -23,6 +24,7 @@ pub use input::Input;
 pub use model::{ClassRow, CodexEntry, MenuRow, ReplayStatus, Tag};
 pub use profile::{Profile, RunRecord, date_string};
 pub use render::buffer_text;
+pub use sound::{Cue, Mood, SOUND_LEVELS, Scene, Sound};
 pub use theme::{Palette, Theme, ThemeId, Tone};
 pub use tips::Tip;
 

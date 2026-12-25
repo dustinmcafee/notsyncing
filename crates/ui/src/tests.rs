@@ -1,7 +1,7 @@
 use crate::app::{Aim, EffectKind, TITLE_ITEMS, TitleItem};
 use crate::{
-    App, AppConfig, Input, Mode, Overlay, Panel, Profile, Screen, ThemeId, Tip, buffer_text,
-    daily_seed,
+    App, AppConfig, Cue, Input, Mode, Mood, Overlay, Panel, Profile, Screen, Sound, ThemeId, Tip,
+    buffer_text, daily_seed,
 };
 use notsyncing_core::bot::Bot;
 use notsyncing_core::content::{CPU_MAX, FD_SLOTS};
@@ -274,6 +274,20 @@ fn settings_change_and_are_saved() {
     let before = draw(&mut app, 80, 24);
     assert!(buffer_text(&before).contains("tokyo night"));
 
+    // Sound and music come first.
+    assert_eq!((app.profile().sound, app.profile().music), (2, true));
+    assert!(buffer_text(&before).contains("medium"));
+    app.input(Input::Confirm);
+    assert_eq!(app.sound_level(), 3);
+    assert!(frame(&mut app, 80, 24).contains("high"));
+    app.input(Input::Confirm);
+    assert_eq!(app.sound_level(), 0, "it wraps round to off");
+    assert!(frame(&mut app, 80, 24).contains("off"));
+    app.input(Input::Move(Dir::S));
+    app.input(Input::Confirm);
+    assert!(!app.music_on());
+
+    app.input(Input::Move(Dir::S));
     app.input(Input::Confirm);
     assert_eq!(app.profile().theme, ThemeId::Amber);
     let after = draw(&mut app, 80, 24);
@@ -294,15 +308,18 @@ fn settings_change_and_are_saved() {
     let saved = app.take_save().expect("changes are saved");
     let restored = Profile::from_json(&saved);
     assert_eq!(restored.theme, ThemeId::Amber);
+    assert_eq!((restored.sound, restored.music), (0, false));
     assert_eq!(restored.walk_ms, 90);
     assert!(!restored.tips_on);
     assert!(app.take_save().is_none(), "saved once");
 
     // Tapping a row changes it too, and "back" goes back.
     frame(&mut app, 80, 24);
-    tap_on(&mut app, Input::Pick(0));
+    tap_on(&mut app, Input::Pick(2));
     assert_eq!(app.profile().theme, ThemeId::Phosphor);
-    tap_on(&mut app, Input::Pick(4));
+    tap_on(&mut app, Input::Pick(0));
+    assert_eq!(app.sound_level(), 1);
+    tap_on(&mut app, Input::Pick(6));
     assert_eq!(app.screen(), Screen::Title);
 }
 
@@ -1717,6 +1734,8 @@ fn escape_opens_a_menu_and_the_run_waits_under_it() {
             "> resume",
             "keys",
             "status",
+            "sound",
+            "music",
             "theme",
             "walk speed",
             "tips",
@@ -1779,8 +1798,22 @@ fn the_pause_menu_reaches_help_status_and_settings() {
 
     // Settings change in place, are shown, and are saved.
     app.take_save();
-    let theme = app.profile().theme;
+    let level = app.sound_level();
     pick(&mut app, 3);
+    assert_eq!(app.overlay(), Some(Overlay::Pause), "the menu stays up");
+    assert_ne!(app.sound_level(), level);
+    app.input(Input::Cancel);
+    let music = app.music_on();
+    pick(&mut app, 4);
+    assert_eq!(app.music_on(), !music);
+    assert!(frame(&mut app, 100, 30).contains(if music {
+        "music         off"
+    } else {
+        "music         on"
+    }));
+    app.input(Input::Cancel);
+    let theme = app.profile().theme;
+    pick(&mut app, 5);
     assert_eq!(app.overlay(), Some(Overlay::Pause), "the menu stays up");
     assert_ne!(app.profile().theme, theme);
     assert!(frame(&mut app, 100, 30).contains(app.profile().theme.name()));
@@ -1812,7 +1845,7 @@ fn the_pause_menu_reaches_help_status_and_settings() {
 fn the_pause_menu_can_abandon_the_run_or_quit_and_asks_first() {
     let mut app = playing(1);
     app.input(Input::Cancel);
-    for _ in 0..6 {
+    for _ in 0..8 {
         app.input(Input::Move(Dir::S));
     }
     app.input(Input::Confirm);
@@ -1822,7 +1855,7 @@ fn the_pause_menu_can_abandon_the_run_or_quit_and_asks_first() {
     assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
 
     app.input(Input::Cancel);
-    for _ in 0..7 {
+    for _ in 0..9 {
         app.input(Input::Move(Dir::S));
     }
     app.input(Input::Confirm);
@@ -1848,7 +1881,7 @@ fn the_pause_menu_rows_are_tappable_and_a_tap_elsewhere_resumes() {
         frame(&mut app, w, h);
         // Only the menu can be tapped while it is up.
         assert!(app.hits.iter().all(|(_, i)| matches!(i, Input::Pick(_))));
-        assert_eq!(app.hits.len(), 8);
+        assert_eq!(app.hits.len(), 10);
         tap_on(&mut app, Input::Pick(2));
         assert_eq!(app.overlay(), Some(Overlay::Sheet));
         app.input(Input::Other);
@@ -2080,4 +2113,114 @@ fn the_stop_button_stops_a_walk_and_never_opens_the_menu() {
     // A second tap, arriving after the walk has already ended, does nothing.
     app.input(Input::StopWalk);
     assert_eq!((app.screen(), app.overlay()), (Screen::Play, None));
+}
+
+#[test]
+fn the_game_says_what_should_be_heard() {
+    let mut app = new_app(1);
+    assert_eq!(app.scene().mood, Mood::Menu);
+    assert_eq!(app.scene().pressure, 0);
+    assert!(app.take_cues().is_empty());
+
+    // Menus: a tick for the cursor, a click for a choice, a step back out.
+    app.input(Input::Move(Dir::S));
+    assert_eq!(app.take_cues(), vec![Cue::centre(Sound::MenuMove)]);
+    select_title(&mut app, TitleItem::Settings);
+    app.take_cues();
+    app.input(Input::Confirm);
+    assert_eq!(
+        app.take_cues(),
+        vec![Cue::centre(Sound::MenuSelect)],
+        "a setting changed"
+    );
+    app.input(Input::Cancel);
+    assert_eq!(app.take_cues(), vec![Cue::centre(Sound::MenuBack)]);
+    // A key that does nothing makes no sound.
+    app.input(Input::Other);
+    assert!(app.take_cues().is_empty());
+
+    // In a run the music follows the floor and its pressure.
+    select_title(&mut app, TitleItem::Run);
+    app.input(Input::Confirm);
+    app.take_cues();
+    let scene = app.scene();
+    assert_eq!(scene.mood, Mood::Floor(Region::Heap));
+    assert_eq!(i32::from(scene.pressure), app.game().pressure());
+    assert!(!scene.hunted && !scene.boss && !scene.paused);
+
+    // What happens is heard: a step, and a wall that is not one.
+    let dir = open_neighbour(&app);
+    app.input(Input::Move(dir));
+    assert!(app.take_cues().contains(&Cue::centre(Sound::Step)));
+    app.input(Input::Sys(Syscall::Fork));
+    assert!(app.take_cues().iter().any(|c| c.sound == Sound::Fork));
+    // A refused call is heard too, and costs nothing.
+    let tick = app.game().tick;
+    app.input(Input::Sys(Syscall::Exec));
+    assert_eq!(app.game().tick, tick);
+    assert!(app.take_cues().iter().any(|c| c.sound == Sound::Denied));
+
+    // A menu over the run is a pause for the music as well.
+    app.input(Input::Cancel);
+    assert!(app.scene().paused);
+    assert_eq!(app.take_cues(), vec![Cue::centre(Sound::MenuSelect)]);
+    app.input(Input::Cancel);
+    assert_eq!(app.take_cues(), vec![Cue::centre(Sound::MenuBack)]);
+
+    // The end of a run has its own mood, and its own sound.
+    finish(&mut app);
+    assert_eq!(app.screen(), Screen::End);
+    let won = app.game().state == RunState::Won;
+    assert_eq!(app.scene().mood, Mood::Ended { won });
+    let cues = app.take_cues();
+    assert!(
+        cues.len() <= 48,
+        "a frontend that never listens costs nothing"
+    );
+}
+
+#[test]
+fn sounds_far_to_one_side_are_heard_from_that_side() {
+    let mut app = quiet(1);
+    app.take_cues();
+    let me = app.game().player_pos();
+    let g = app.game();
+    let (west, east) = (
+        g.map
+            .tiles
+            .positions()
+            .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor)
+            .min_by_key(|p| p.x)
+            .unwrap(),
+        g.map
+            .tiles
+            .positions()
+            .filter(|p| g.map.is_visible(*p) && g.map.tiles[*p] == Tile::Floor)
+            .max_by_key(|p| p.x)
+            .unwrap(),
+    );
+    assert!(west.x < me.x || east.x > me.x, "room to one side at least");
+    for (spot, pid) in [(west, 9001), (east, 9002)] {
+        if spot.x == me.x {
+            continue;
+        }
+        let mut foe = Entity::spawn(pid, Kind::Orphan, spot, u64::MAX / 2);
+        foe.awake = false;
+        app.game.entities.push(foe);
+        app.input(Input::Sys(Syscall::Kill));
+        if app.aim().is_none() {
+            continue; // out of range of the call on this map
+        }
+        app.input(Input::MapCell {
+            x: spot.x,
+            y: spot.y,
+        });
+        let cues = app.take_cues();
+        let cue = cues
+            .iter()
+            .find(|c| matches!(c.sound, Sound::Signal | Sound::Kill))
+            .unwrap_or_else(|| panic!("no sound for the signal: {cues:?}"));
+        assert_eq!(cue.pan.signum(), (spot.x - me.x).signum() as i8, "{cue:?}");
+        app.game.entities.retain(|e| e.pid != pid);
+    }
 }
