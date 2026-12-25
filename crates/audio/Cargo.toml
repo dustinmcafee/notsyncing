@@ -1,0 +1,15 @@
+[package]
+name = "notsyncing-audio"
+description = "Sound for Not Syncing: every effect and the soundtrack are synthesised here, with no sound files and no device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+notsyncing-core.workspace = true
+notsyncing-ui.workspace = true
+
+[lints]
+workspace = true

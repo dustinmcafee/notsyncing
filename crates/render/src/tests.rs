@@ -415,13 +415,13 @@ fn the_pause_menu_is_clickable_and_covers_what_is_under_it() {
         click(&r, &mut app, Input::Cancel);
         assert_eq!(app.overlay(), Some(notsyncing_ui::Overlay::Pause));
         let before = frame(&mut r, &app, w, h);
-        // Its eight rows, over one hit the size of the window that closes it.
-        assert_eq!(r.hits.len(), 9);
+        // Its ten rows, over one hit the size of the window that closes it.
+        assert_eq!(r.hits.len(), 11);
         assert_eq!(r.hits[0].1, Input::Cancel);
         assert!(r.hits[1..].iter().all(|(_, i)| matches!(i, Input::Pick(_))));
 
         // Changing the theme from here recolours the frame at once.
-        click(&r, &mut app, Input::Pick(3));
+        click(&r, &mut app, Input::Pick(5));
         assert_eq!(app.overlay(), Some(notsyncing_ui::Overlay::Pause));
         assert_ne!(frame(&mut r, &app, w, h), before);
 

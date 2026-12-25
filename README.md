@@ -43,6 +43,12 @@ network card, and transmit yourself off the box before the panic.
   a swapfile and a core dump. **Shared objects** are perks for the run.
 - **Six classes**, unlocked by play: `sh`, `sshd`, `crond`, `python3`,
   `cargo` and `kworker`.
+- **Sound, all of it synthesised**: there is not one sound file. A
+  soundtrack that is made up as it plays, in a different key, scale and pace
+  for each region, with memory pressure as its conductor: the tempo rises,
+  the filter opens and the drums come in as memory runs out, and a heartbeat
+  sits on top when the OOM killer is after you. Forty-six effects, placed
+  left and right by where on the map they happened, in a little reverb.
 - A codex, run history, a daily seed, replays of every run, four colour
   themes, and hints the first time each situation comes up.
 
@@ -83,10 +89,13 @@ you find more man pages, items and memory, and you will usually meet the OOM
 killer; head straight for the exit and you rarely will, and arrive poorer.
 The status line counts down to it once it is close.
 
+Sound level and music are in the settings and in the pause menu. The window
+and the Android app have sound; the terminal build is silent.
+
 Useful options: `--seed 0x2a` for a particular run, `--replay FILE` to watch
 a recording (the last run is always saved as `last.replay`), `--data-dir` and
-`--no-save` to control where progress is kept, and `--print-data-dir` to see
-where that is.
+`--no-save` to control where progress is kept, `--print-data-dir` to see
+where that is, and `--mute` to open no sound device at all.
 
 ## Android
 
@@ -113,6 +122,7 @@ a level at a time elsewhere.
 | `crates/core` | The simulation. Deterministic: no I/O, no floating point, its own PRNG. The same seed, class and actions give the same game on every platform, which is what replays and daily seeds rest on. Also holds the built-in bot. |
 | `crates/ui` | The application: screens, input handling, the run lifecycle, profile, tips and replays, plus the terminal view. It hands both views the same plain data to draw. |
 | `crates/render` | The graphical view. Draws a frame to a pixel image with an anti-aliased vector rasteriser. Needs no GPU and no display, so it can be tested and screenshotted anywhere. |
+| `crates/audio` | The sound. A synthesiser, a generative soundtrack and a mixer that fill buffers of samples on demand. Needs no sound device, so it is tested by looking at the numbers. |
 | `crates/desktop` | `notsyncing`: a native window around the renderer. |
 | `crates/term` | `notsyncing-term`: the terminal frontend. |
 | `crates/android` | The JNI layer for the Android app in `android/`. |
@@ -123,7 +133,7 @@ frontend only translates its own keys, clicks or touches.
 ## Development
 
 ```sh
-cargo test                  # about 265 tests
+cargo test                  # about 290 tests
 cargo clippy --all-targets
 
 # Bot win rates and causes of death, per class:
@@ -141,6 +151,8 @@ cargo run --release -- --seed 3 --screenshot frame.png --keys '{enter}f'
 cargo run -p notsyncing-term -- --seed 1 --dump 80x24 --keys '{enter}'
 # Frame times:
 cargo run -p notsyncing-render --release --example bench
+# A minute of the sound as a WAV file, to listen to without playing:
+cargo run -p notsyncing-audio --release --example preview preview.wav
 ```
 
 The tests include map validity over hundreds of seeds per region, random-play

@@ -3,6 +3,7 @@
 
 use crate::input::Input;
 use crate::profile::{Profile, RunRecord, WALK_SPEEDS};
+use crate::sound::{self, Cue, Mood, SOUND_LEVELS, Scene, Sound};
 use crate::theme::{Theme, Tone};
 use crate::tips::Tip;
 use notsyncing_core::content::{FD_BASE, Loot};
@@ -124,6 +125,8 @@ pub(crate) const TITLE_ITEMS: [TitleItem; 7] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsItem {
+    Sound,
+    Music,
     Theme,
     Walk,
     Tips,
@@ -137,6 +140,8 @@ pub(crate) enum PauseItem {
     Resume,
     Help,
     Status,
+    Sound,
+    Music,
     Theme,
     Walk,
     Tips,
@@ -144,10 +149,12 @@ pub(crate) enum PauseItem {
     Exit,
 }
 
-pub(crate) const PAUSE_ITEMS: [PauseItem; 8] = [
+pub(crate) const PAUSE_ITEMS: [PauseItem; 10] = [
     PauseItem::Resume,
     PauseItem::Help,
     PauseItem::Status,
+    PauseItem::Sound,
+    PauseItem::Music,
     PauseItem::Theme,
     PauseItem::Walk,
     PauseItem::Tips,
@@ -155,7 +162,13 @@ pub(crate) const PAUSE_ITEMS: [PauseItem; 8] = [
     PauseItem::Exit,
 ];
 
-pub(crate) const SETTINGS_ITEMS: [SettingsItem; 5] = [
+/// Sounds wait here for a frontend to collect them. One that never does,
+/// such as the terminal, must not make the queue grow for ever.
+const CUES_MAX: usize = 48;
+
+pub(crate) const SETTINGS_ITEMS: [SettingsItem; 7] = [
+    SettingsItem::Sound,
+    SettingsItem::Music,
     SettingsItem::Theme,
     SettingsItem::Walk,
     SettingsItem::Tips,
@@ -266,6 +279,8 @@ pub struct App {
     pub(crate) codex_row: usize,
     pub(crate) settings_row: usize,
     pub(crate) pause_row: usize,
+    /// Sounds not yet collected by the frontend.
+    cues: Vec<Cue>,
     pub(crate) history_scroll: usize,
 
     screen_ms: u32,
@@ -331,6 +346,7 @@ impl App {
             codex_row: 0,
             settings_row: 0,
             pause_row: 0,
+            cues: Vec::new(),
             history_scroll: 0,
             screen_ms: 0,
             log_tick: 0,
@@ -388,6 +404,74 @@ impl App {
 
     pub fn is_exploring(&self) -> bool {
         self.exploring
+    }
+
+    // ---- sound -------------------------------------------------------------
+
+    /// The sounds made since this was last called, oldest first.
+    pub fn take_cues(&mut self) -> Vec<Cue> {
+        std::mem::take(&mut self.cues)
+    }
+
+    /// How loud the player wants it: 0 is off, 3 the loudest.
+    pub fn sound_level(&self) -> u8 {
+        self.profile.sound
+    }
+
+    pub fn music_on(&self) -> bool {
+        self.profile.music
+    }
+
+    /// What the soundtrack should be following right now.
+    pub fn scene(&self) -> Scene {
+        let g = &self.game;
+        let mood = match self.screen {
+            Screen::Play | Screen::Replay => Mood::Floor(g.region),
+            Screen::End => Mood::Ended {
+                won: g.state == RunState::Won,
+            },
+            _ => Mood::Menu,
+        };
+        let playing = matches!(mood, Mood::Floor(_));
+        Scene {
+            mood,
+            pressure: if playing {
+                g.pressure().clamp(0, 1000) as u16
+            } else {
+                0
+            },
+            hunted: playing && self.hunted(),
+            boss: playing && g.boss().is_some_and(|b| b.awake),
+            paused: self.overlay.is_some(),
+        }
+    }
+
+    fn cue(&mut self, cue: Cue) {
+        if self.cues.len() < CUES_MAX {
+            self.cues.push(cue);
+        }
+    }
+
+    /// What can be heard to have changed in the interface: which screen or
+    /// overlay is up, where each menu's cursor is, and the settings.
+    #[allow(clippy::type_complexity)]
+    fn ui_state(&self) -> ((Screen, Option<Overlay>, bool), [usize; 6], [u32; 3]) {
+        (
+            (self.screen, self.overlay, self.mode == Mode::Normal),
+            [
+                self.menu,
+                self.class_cursor,
+                self.codex_tab,
+                self.codex_row,
+                self.settings_row,
+                self.pause_row,
+            ],
+            [
+                u32::from(self.profile.sound) | (u32::from(self.profile.music) << 8),
+                self.profile.walk_ms | (u32::from(self.profile.tips_on) << 16),
+                self.profile.theme as u32 | ((self.profile.class as u32) << 8),
+            ],
+        )
     }
 
     /// The profile as JSON, if it has changed since this was last called.
@@ -500,6 +584,35 @@ impl App {
     // ---- input -----------------------------------------------------------
 
     pub fn input(&mut self, input: Input) {
+        let before = self.ui_state();
+        self.handle(input);
+        // The interface answers what was done to it: a tick when a cursor
+        // moves, and a click or a step back when something opens, closes
+        // or changes.
+        let after = self.ui_state();
+        if after == before {
+            return;
+        }
+        let sound = if before.0 != after.0 {
+            // Something opening is a click, whatever key opened it. Leaving
+            // a screen or closing what was open is a step back.
+            let opened = after.0.1.is_some() && before.0.1 != after.0.1;
+            let closed = before.0.1.is_some() && after.0.1.is_none();
+            let left = matches!(input, Input::Cancel | Input::Quit);
+            if !opened && (closed || left) {
+                Sound::MenuBack
+            } else {
+                Sound::MenuSelect
+            }
+        } else if before.2 != after.2 {
+            Sound::MenuSelect
+        } else {
+            Sound::MenuMove
+        };
+        self.cue(Cue::centre(sound));
+    }
+
+    fn handle(&mut self, input: Input) {
         if input == Input::ForceQuit {
             self.quit = true;
             return;
@@ -699,7 +812,14 @@ impl App {
             Input::Confirm => self.pause_activate(),
             // Left and right change a setting, and do nothing to the rest.
             Input::Move(Dir::E | Dir::W)
-                if matches!(item, PauseItem::Theme | PauseItem::Walk | PauseItem::Tips) =>
+                if matches!(
+                    item,
+                    PauseItem::Sound
+                        | PauseItem::Music
+                        | PauseItem::Theme
+                        | PauseItem::Walk
+                        | PauseItem::Tips
+                ) =>
             {
                 self.pause_activate();
             }
@@ -716,6 +836,8 @@ impl App {
             PauseItem::Resume => self.overlay = None,
             PauseItem::Help => self.overlay = Some(Overlay::Help),
             PauseItem::Status => self.overlay = Some(Overlay::Sheet),
+            PauseItem::Sound => self.setting_change(SettingsItem::Sound),
+            PauseItem::Music => self.setting_change(SettingsItem::Music),
             PauseItem::Theme => self.setting_change(SettingsItem::Theme),
             PauseItem::Walk => self.setting_change(SettingsItem::Walk),
             PauseItem::Tips => self.setting_change(SettingsItem::Tips),
@@ -730,6 +852,10 @@ impl App {
 
     fn setting_change(&mut self, item: SettingsItem) {
         match item {
+            SettingsItem::Sound => {
+                self.profile.sound = (self.profile.sound + 1) % SOUND_LEVELS.len() as u8;
+            }
+            SettingsItem::Music => self.profile.music = !self.profile.music,
             SettingsItem::Theme => {
                 self.profile.theme = self.profile.theme.next();
                 self.theme = self.profile.theme.theme();
@@ -1357,9 +1483,13 @@ impl App {
             self.recorded.push(action);
         }
         let class = self.game.class;
+        let (me, here) = (self.game.player, self.game.player_pos());
         for event in &events {
             self.animate(event);
             self.float_for(event);
+            if let Some(cue) = sound::cue_for(event, me, here) {
+                self.cue(cue);
+            }
             if let Some((level, text)) = event.describe(class) {
                 self.push_log(level.into(), text);
             }
@@ -1387,6 +1517,9 @@ impl App {
     fn finish_run(&mut self) {
         let record = RunRecord::of(&self.game, self.today, self.daily_counts);
         self.unlocked_now = self.profile.record(record);
+        if !self.unlocked_now.is_empty() {
+            self.cue(Cue::centre(Sound::Unlock));
+        }
         self.dirty = true;
         let replay = Replay::new(
             self.game.seed,

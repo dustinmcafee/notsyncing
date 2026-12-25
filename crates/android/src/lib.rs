@@ -6,10 +6,12 @@
 
 mod jni_glue;
 
+use notsyncing_audio::Mixer;
 use notsyncing_render::Renderer;
 use notsyncing_ui::storage::Storage;
 use notsyncing_ui::{App, AppConfig, Input};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// One running game: its state, its renderer and where it saves.
 /// While playing, progress is written at most this often. Leaving the app
@@ -22,7 +24,14 @@ pub struct Session {
     storage: Storage,
     /// Time since progress was last written.
     since_save_ms: u32,
+    /// The synthesiser. It is shared with the thread that feeds the sound
+    /// output, which must never have to wait for a frame to be drawn, so it
+    /// has a lock of its own.
+    mixer: Arc<Mutex<Mixer>>,
 }
+
+/// The sample rate assumed until the app says what the device uses.
+const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
 impl Session {
     /// Starts the game. `data_dir` is the app's private files directory.
@@ -38,6 +47,7 @@ impl Session {
             renderer: Renderer::new(),
             storage,
             since_save_ms: 0,
+            mixer: Arc::new(Mutex::new(Mixer::new(DEFAULT_SAMPLE_RATE))),
         }
     }
 
@@ -53,6 +63,7 @@ impl Session {
         }
         let dt = dt_ms.min(250);
         self.app.tick(dt);
+        self.sync_sound();
         self.renderer.update(&self.app, dt);
         self.renderer.draw(&self.app, w, h);
         out.copy_from_slice(self.renderer.rgba());
@@ -63,6 +74,21 @@ impl Session {
             self.persist();
         }
         true
+    }
+
+    /// Starts sound afresh at the device's sample rate, and returns the
+    /// mixer for the output thread to draw samples from.
+    pub fn start_sound(&mut self, sample_rate: u32) -> Arc<Mutex<Mixer>> {
+        self.mixer = Arc::new(Mutex::new(Mixer::new(sample_rate)));
+        self.sync_sound();
+        self.mixer.clone()
+    }
+
+    /// Hands the mixer what the game has queued.
+    fn sync_sound(&mut self) {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.sync(&mut self.app);
+        }
     }
 
     /// A touch at a pixel of the last frame.
@@ -242,7 +268,7 @@ mod tests {
 
         // Leaving the run is on the menu, and asks first.
         s.back();
-        for _ in 0..6 {
+        for _ in 0..8 {
             s.key(Key::Down);
         }
         s.key(Key::Enter);
@@ -332,5 +358,37 @@ mod tests {
         }
         assert!(frames > 1, "not on the very next frame");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_happens_in_the_game_reaches_the_sound_output() {
+        let mut s = Session::new(1, 20_000, None);
+        let mixer = s.start_sound(44_100);
+        assert_eq!(mixer.lock().unwrap().sample_rate(), 44_100);
+        let (w, h) = (64u32, 64u32);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+
+        // The title screen has music.
+        assert!(s.frame(&mut out, w, h, 16));
+        let mut samples = vec![0i16; 44_100 * 2];
+        mixer.lock().unwrap().fill_i16(&mut samples);
+        assert!(
+            samples.iter().any(|v| v.unsigned_abs() > 200),
+            "music plays"
+        );
+
+        // A key press is heard on the next frame, and only once.
+        s.key(Key::Down);
+        assert_eq!(mixer.lock().unwrap().voices(), 0, "not before the frame");
+        assert!(s.frame(&mut out, w, h, 16));
+        assert_eq!(mixer.lock().unwrap().voices(), 1);
+        assert!(s.frame(&mut out, w, h, 16));
+        assert_eq!(mixer.lock().unwrap().voices(), 1);
+        assert!(s.app().scene().pressure == 0);
+
+        // Starting sound again, as on returning to the app, begins clean.
+        let again = s.start_sound(48_000);
+        assert_eq!(again.lock().unwrap().voices(), 0);
+        assert_eq!(again.lock().unwrap().sample_rate(), 48_000);
     }
 }

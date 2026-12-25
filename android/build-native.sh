@@ -15,6 +15,11 @@ if [ ! -d "${ANDROID_NDK_HOME:-/nonexistent}" ]; then
     exit 1
 fi
 
+# The pinned compiler needs the Android targets; adding them again is free.
+if command -v rustup >/dev/null 2>&1; then
+    rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android >/dev/null
+fi
+
 profile="${1:-release}"
 flags=()
 [ "$profile" = "release" ] && flags+=(--release)

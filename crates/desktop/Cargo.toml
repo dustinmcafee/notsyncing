@@ -15,8 +15,10 @@ path = "src/main.rs"
 notsyncing-core.workspace = true
 notsyncing-ui.workspace = true
 notsyncing-render.workspace = true
+notsyncing-audio.workspace = true
 winit = "0.30"
 softbuffer = "0.4"
+cpal = "0.18"
 
 [lints]
 workspace = true
